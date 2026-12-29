@@ -1,11 +1,12 @@
 import json
 import threading
 import unittest
+from unittest.mock import patch
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 from srfc.cli import main
-from srfc.lab import sanitized_alert
+from srfc.lab import external_target, sanitized_alert
 from srfc.lab_guard import Budget, allowed_request, handler_for
 from srfc.report import render_html
 from srfc.web import _read_public_url, discover_site, safe_url
@@ -138,6 +139,62 @@ class GuardTests(unittest.TestCase):
         status, _ = request("GET", "http://juice.lab:3000/robots.txt")
         self.assertEqual(status, 429)
         self.assertGreaterEqual(budget.blocked, 1)
+
+
+class ExternalDastTests(unittest.TestCase):
+    def test_target_must_resolve_only_to_public_addresses(self):
+        public = {
+            "addresses": ["203.0.113.10"], "excluded_addresses": [], "dns_error": None,
+        }
+        with patch("srfc.lab.resolve_host", return_value=public):
+            self.assertEqual(external_target("https://example.com/app?view=1"),
+                             "https://example.com/app?view=1")
+        with patch("srfc.lab.resolve_host", return_value={
+            "addresses": [], "excluded_addresses": [{"address": "127.0.0.1"}], "dns_error": None,
+        }):
+            with self.assertRaises(ValueError):
+                external_target("https://localhost/")
+
+    def test_external_alerts_keep_only_the_authorized_origin(self):
+        alert = sanitized_alert({
+            "pluginId": "40018", "confidence": "Low", "risk": "High", "method": "GET",
+            "url": "https://app.example/rest?q=payload",
+        }, {"40018": "SQL injection"}, allow_other=True, allowed_host="app.example",
+            fallback_url="https://app.example/")
+        self.assertEqual(alert["request"]["url"], "https://app.example/rest?q=%5Bredacted%5D")
+        self.assertIsNone(sanitized_alert({
+            "pluginId": "40018", "confidence": "Low", "risk": "High",
+            "url": "http://app.example:8080/rest?q=payload",
+        }, {"40018": "SQL injection"}, allow_other=True, allowed_host="app.example",
+            allowed_origin=("https", "app.example", 443)))
+        self.assertIsNone(sanitized_alert({
+            "pluginId": "40018", "confidence": "Low", "risk": "High",
+            "url": "https://other.example/rest?q=payload",
+        }, {"40018": "SQL injection"}, allow_other=True, allowed_host="app.example"))
+
+    def test_external_dast_requires_authorization(self):
+        with self.assertRaises(SystemExit):
+            main(["zap", "https://example.com"])
+
+    def test_external_report_shows_the_target_not_juice_shop(self):
+        report = {
+            "schema_version": 1, "finished_at": "2026-01-01T00:00:00+00:00",
+            "scope": {
+                "seeds": ["app.example"], "active": True, "external_dast": True,
+                "dast_target": "https://app.example/",
+            },
+            "summary": {"candidates": 0, "hosts_with_public_addresses": 0,
+                        "open_tcp_endpoints": 0, "tcp_endpoints_checked": 0},
+            "assets": [], "warnings": [], "limitations": [], "sources": [], "deferred_candidates": [],
+            "web": {"sites": [], "javascript": True},
+            "dast": {
+                "status": "partial", "target": "https://app.example/", "alerts": [],
+            },
+        }
+        html = render_html(report)
+        self.assertIn("Authorized DAST", html)
+        self.assertIn("https://app.example/", html)
+        self.assertNotIn("Isolated local Juice Shop only", html)
 
 
 class ReportTests(unittest.TestCase):

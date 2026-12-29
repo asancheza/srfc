@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .report import save_reports
-from .web import BODY_LIMIT, LoginPage, safe_url
+from .core import resolve_host
+from .web import BODY_LIMIT, LoginPage, _read_public_url, normalize_url, origin, safe_url
 
 
 ZAP_IMAGE = "ghcr.io/zaproxy/zaproxy:stable"
@@ -156,29 +157,42 @@ def fetch_guard(container, url, timeout):
     return body, {"status": status, "content_type": content_type, "bytes": len(body)}
 
 
-def configure_zap(container, key, rules, broad, seconds):
+def target_origin(url):
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
+
+
+def scope_regex(url):
+    return re.escape(target_origin(url)) + r".*"
+
+
+def configure_zap(container, key, rules, broad, seconds, target=LAB_URL, guarded=True):
     def action(component, operation, **params):
         return api(container, key, component, "action", operation, **params)
 
-    action("network", "setHttpProxy", host="srfc.guard", port=8080)
-    exclusions = api(container, key, "network", "view", "getHttpProxyExclusions").get("getHttpProxyExclusions") or []
-    if isinstance(exclusions, dict):
-        exclusions = [exclusions]
-    for exclusion in exclusions:
-        host = exclusion.get("host") if isinstance(exclusion, dict) else None
-        if host:
-            action("network", "removeHttpProxyExclusion", host=host)
-    action("network", "setHttpProxyEnabled", enabled="true")
+    if guarded:
+        action("network", "setHttpProxy", host="srfc.guard", port=8080)
+        exclusions = api(container, key, "network", "view", "getHttpProxyExclusions").get("getHttpProxyExclusions") or []
+        if isinstance(exclusions, dict):
+            exclusions = [exclusions]
+        for exclusion in exclusions:
+            host = exclusion.get("host") if isinstance(exclusion, dict) else None
+            if host:
+                action("network", "removeHttpProxyExclusion", host=host)
+        action("network", "setHttpProxyEnabled", enabled="true")
+    else:
+        action("network", "setHttpProxyEnabled", enabled="false")
     action("network", "setSocksProxyEnabled", enabled="false")
     action("network", "setConnectionTimeout", timeout=8 if broad else 3)
-    if api(container, key, "network", "view", "isHttpProxyEnabled")["isHttpProxyEnabled"] != "true":
+    proxy_enabled = api(container, key, "network", "view", "isHttpProxyEnabled")["isHttpProxyEnabled"] == "true"
+    if proxy_enabled != guarded:
         raise RuntimeError("ZAP did not enable the mandatory egress guard")
     if not broad:
         action("pscan", "disableAllScanners")
     context = action("context", "newContext", contextName="srfc-lab")["contextId"]
     action(
         "context", "includeInContext", contextName="srfc-lab",
-        regex=r"http://juice\.lab:3000(?:/.*)?" if broad else r"http://juice\.lab:3000/rest/products/search(?:\?[^#]*)?",
+        regex=scope_regex(target) if broad else re.escape(target) + r"(?:\?[^#]*)?",
     )
     action("context", "setContextInScope", contextName="srfc-lab", booleanInScope="true")
     action(
@@ -221,7 +235,10 @@ def configure_zap(container, key, rules, broad, seconds):
     return context, {rule_id: rules[rule_id] for rule_id in selected}, passive
 
 
-def sanitized_alert(alert, rules, response=None, allow_other=False):
+def sanitized_alert(
+    alert, rules, response=None, allow_other=False, allowed_host="juice.lab",
+    fallback_url=None, allowed_origin=None,
+):
     identifier = str(alert.get("pluginId"))
     if not re.fullmatch(r"\d{1,6}", identifier) or (identifier not in rules and not allow_other):
         return None
@@ -239,10 +256,12 @@ def sanitized_alert(alert, rules, response=None, allow_other=False):
     if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}:
         method = "GET"
     try:
-        url = safe_url(alert.get("url") or LAB_URL + "/")
+        url = safe_url(alert.get("url") or fallback_url or LAB_URL + "/")
     except ValueError:
-        url = LAB_URL + "/"
-    if urllib.parse.urlsplit(url).hostname != "juice.lab":
+        url = fallback_url or LAB_URL + "/"
+    if urllib.parse.urlsplit(url).hostname != allowed_host:
+        return None
+    if allowed_origin and origin(url) != allowed_origin:
         return None
     return {
         "rule_id": identifier, "name": name, "classification": "unverified_scanner_alert",
@@ -254,10 +273,11 @@ def sanitized_alert(alert, rules, response=None, allow_other=False):
     }
 
 
-def collect_alerts(container, key, rules, allow_other=False):
+def collect_alerts(container, key, rules, allow_other=False, target=LAB_URL):
+    allowed_host = urllib.parse.urlsplit(target).hostname
     alerts = []
     for start in range(0, 1000, 200):
-        page = api(container, key, "core", "view", "alerts", baseurl=LAB_URL, start=start, count=200)["alerts"]
+        page = api(container, key, "core", "view", "alerts", baseurl=target, start=start, count=200)["alerts"]
         alerts.extend(page)
         if len(page) < 200:
             break
@@ -273,9 +293,13 @@ def collect_alerts(container, key, rules, allow_other=False):
             except (RuntimeError, KeyError, ValueError):
                 response = None
         try:
-            result.append(sanitized_alert(alert, rules, response, allow_other))
+            result.append(sanitized_alert(
+                alert, rules, response, allow_other, allowed_host, target, origin(target)
+            ))
         except ValueError:
-            result.append(sanitized_alert({**alert, "url": LAB_URL + "/"}, rules, response, allow_other))
+            result.append(sanitized_alert(
+                {**alert, "url": target}, rules, response, allow_other, allowed_host, target, origin(target)
+            ))
     unique = []
     seen = set()
     order = {"High": 0, "Medium": 1, "Low": 2, "Informational": 3, "Unknown": 4}
@@ -290,12 +314,16 @@ def collect_alerts(container, key, rules, allow_other=False):
     return unique[:80], max(0, len(unique) - 80)
 
 
-def discover(container, key, context, guard, guard_key, max_requests, deadline, warnings):
+def zap_message_count(container, key, target):
+    result = api(container, key, "core", "view", "numberOfMessages", baseurl=target)
+    return int(result.get("numberOfMessages", 0))
+
+
+def discover(container, key, context, max_requests, deadline, warnings, room=None, target=LAB_URL):
     coverage = {"spider": "not_started", "ajax_spider": "not_started", "openapi": "not_found", "urls": 0}
 
-    def room():
-        status = guard_status(guard, guard_key)
-        return status["requests"] < int(max_requests * 0.35) and time.monotonic() < deadline - 90
+    if room is None:
+        room = lambda: time.monotonic() < deadline
 
     if room():
         try:
@@ -310,7 +338,7 @@ def discover(container, key, context, guard, guard_key, max_requests, deadline, 
                 except RuntimeError:
                     continue
             scan_id = api(
-                container, key, "spider", "action", "scan", url=LAB_URL,
+                container, key, "spider", "action", "scan", url=target,
                 contextName="srfc-lab", subtreeOnly="true",
             )["scan"]
             while room():
@@ -333,7 +361,11 @@ def discover(container, key, context, guard, guard_key, max_requests, deadline, 
             warnings.append("Traditional spider did not run; active coverage uses the seeded site tree")
     else:
         coverage["spider"] = "skipped"
-    for spec in SPEC_URLS:
+    specs = SPEC_URLS if target == LAB_URL else tuple(
+        urllib.parse.urljoin(target_origin(target), path)
+        for path in ("api-docs/swagger.json", "swagger.json", "openapi.json", "api/swagger.json", "swagger.yml", "swagger.yaml")
+    )
+    for spec in specs:
         if not room():
             break
         try:
@@ -349,7 +381,7 @@ def discover(container, key, context, guard, guard_key, max_requests, deadline, 
             except RuntimeError:
                 pass
             api(
-                container, key, "ajaxSpider", "action", "scan", url=LAB_URL,
+                container, key, "ajaxSpider", "action", "scan", url=target,
                 contextName="srfc-lab", inScope="true", subtreeOnly="true",
             )
             while room():
@@ -475,8 +507,12 @@ def run_lab(profile, max_requests, seconds, report):
         if guard_status(guard, guard_key)["requests"] <= before:
             raise RuntimeError("ZAP seed request did not traverse the mandatory guard")
         if broad:
+            def lab_room():
+                status = guard_status(guard, guard_key)
+                return status["requests"] < int(max_requests * 0.35) and time.monotonic() < started + seconds - 90
+
             dast["coverage"] = discover(
-                zap, key, context, guard, guard_key, max_requests, started + seconds, report["warnings"],
+                zap, key, context, max_requests, started + seconds, report["warnings"], room=lab_room,
             )
         scan_targets = [SCAN_URL] + ([LAB_URL] if broad else [])
         scan_id = None
@@ -538,6 +574,224 @@ def run_lab(profile, max_requests, seconds, report):
         dast["cleanup"] = "failed" if cleanup_errors else "completed"
         if cleanup_errors:
             report["warnings"].append("Could not remove these exact lab resources: " + ", ".join(cleanup_errors))
+
+
+def external_target(value):
+    target = normalize_url(value)
+    parts = urllib.parse.urlsplit(target)
+    if parts.fragment:
+        raise ValueError("DAST target must not contain a fragment")
+    asset = resolve_host(parts.hostname, ["dast_preflight"])
+    if asset["dns_error"]:
+        raise ValueError("DAST target could not be resolved")
+    if not asset["addresses"] or asset["excluded_addresses"]:
+        raise ValueError("DAST target must resolve only to globally routable addresses")
+    return target
+
+
+def target_addresses(target):
+    asset = resolve_host(urllib.parse.urlsplit(target).hostname, ["dast_preflight"])
+    if asset["dns_error"]:
+        raise ValueError("DAST target could not be resolved")
+    if not asset["addresses"] or asset["excluded_addresses"]:
+        raise ValueError("DAST target must resolve only to globally routable addresses")
+    return asset["addresses"]
+
+
+def run_external(target, addresses, max_requests, seconds, report):
+    prefix = "srfc-zap-" + secrets.token_hex(5)
+    container = None
+    key = secrets.token_urlsafe(32)
+    dast = report["dast"]
+    rules = BROAD_RULES
+    started = None
+    baseline_messages = 0
+
+    try:
+        inspected = json.loads(docker("image", "inspect", ZAP_IMAGE))[0]
+        dast["images"] = {ZAP_IMAGE: {"id": inspected["Id"], "digests": inspected.get("RepoDigests", [])}}
+        container = prefix + "-scan"
+        host = urllib.parse.urlsplit(target).hostname
+        pinned_hosts = [
+            item
+            for address in addresses
+            for item in ("--add-host", f"{host}:{address}")
+        ]
+        docker(
+            "run", "-d", "--name", container, "--label", f"srfc.zap={prefix}",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=2048",
+            "--memory=3g", "--cpus=1", *pinned_hosts, ZAP_IMAGE, "/zap/zap.sh", "-daemon",
+            "-host", "127.0.0.1", "-port", "8080",
+            "-config", f"api.key={key}", "-config", "api.addrs.addr.name=127.0.0.1",
+            "-config", "api.addrs.addr.regex=false", "-config", "start.checkForUpdates=false",
+            "-config", "start.checkAddonUpdates=false",
+        )
+        assert_unpublishable(container)
+        ready_deadline = time.monotonic() + 150
+        while True:
+            try:
+                version = api(container, key, "core", "view", "version")["version"]
+                break
+            except (OSError, ValueError, RuntimeError):
+                if time.monotonic() >= ready_deadline:
+                    raise RuntimeError("ZAP did not become ready within 150 seconds")
+                time.sleep(2)
+        context, selected_rules, passive = configure_zap(
+            container, key, rules, True, seconds, target=target, guarded=False
+        )
+        dast["engine"] = {
+            "name": "OWASP ZAP", "version": version, "rules": selected_rules, "passive": passive,
+        }
+        if not passive:
+            report["warnings"].append("Passive scanners were not enabled; header and cookie checks may be missing")
+
+        body, page = _read_public_url(target, 8)
+        logins = []
+        if page["status"] == 200 and page["content_type"] in {"text/html", "application/xhtml+xml"}:
+            parser = LoginPage()
+            parser.feed(body.decode("utf-8", errors="replace"))
+            logins.extend({
+                "url": safe_url(target), "action": safe_url(form["action"]) if form.get("action") else "",
+                "method": form["method"], "submitted": False, "input_types": form["input_types"],
+            } for form in parser.forms if "password" in form["input_types"])
+        report["web"] = {
+            "sites": [{
+                "seed": safe_url(target), "pages": [{"url": safe_url(target), **page}],
+                "logins": logins, "external_auth": [], "errors": [], "requests": 1, "limited": False,
+                "note": "The scanner is restricted to the exact authorized origin. Payloads are not stored.",
+            }],
+            "javascript": True,
+            "requests": 1,
+        }
+        api(container, key, "core", "action", "accessUrl", url=target, followRedirects="false")
+        baseline_messages = zap_message_count(container, key, target)
+        started = time.monotonic()
+        deadline = started + seconds
+
+        def room():
+            try:
+                used = zap_message_count(container, key, target) - baseline_messages
+                return used < int(max_requests * 0.35) and time.monotonic() < deadline - 30
+            except (RuntimeError, ValueError, KeyError):
+                return time.monotonic() < deadline - 30
+
+        dast["coverage"] = discover(
+            container, key, context, max_requests, deadline, report["warnings"], room=room, target=target
+        )
+        scan_id = None
+        if time.monotonic() < deadline:
+            scan_id = api(
+                container, key, "ascan", "action", "scan", url=target, recurse="true",
+                inScopeOnly="true", scanPolicyName="srfc-lab", method="GET", contextId=context,
+            )["scan"]
+        dast["status"] = "partial"
+        while scan_id and time.monotonic() < deadline:
+            used = zap_message_count(container, key, target) - baseline_messages
+            if used >= max_requests:
+                dast["stop_reason"] = "request_budget"
+                break
+            if int(api(container, key, "ascan", "view", "status", scanId=scan_id)["status"]) == 100:
+                dast["status"] = "completed"
+                break
+            time.sleep(2)
+        else:
+            if scan_id:
+                dast["stop_reason"] = "wall_clock_budget"
+        if scan_id and dast["status"] != "completed":
+            try:
+                api(container, key, "ascan", "action", "stop", scanId=scan_id)
+            except RuntimeError:
+                report["warnings"].append("Could not confirm the active scanner stop")
+        dast["alerts"], omitted = collect_alerts(
+            container, key, selected_rules, allow_other=True, target=target
+        )
+        if omitted:
+            dast["alerts_omitted"] = omitted
+            report["warnings"].append(f"{omitted} additional scanner alerts omitted after deduplication")
+        try:
+            dast["requests"] = max(0, zap_message_count(container, key, target) - baseline_messages)
+        except (RuntimeError, ValueError, KeyError):
+            dast["requests"] = None
+            report["warnings"].append("The scanner could not report its final request count")
+        dast["seconds"] = round(time.monotonic() - started, 2)
+        if dast["status"] != "completed":
+            report["warnings"].append("DAST stopped at its budget; coverage is incomplete")
+    finally:
+        if container:
+            try:
+                docker("rm", "-f", container)
+                dast["cleanup"] = "completed"
+            except RuntimeError:
+                dast["cleanup"] = "failed"
+                report["warnings"].append("Could not remove the exact ZAP container")
+
+
+def zap_main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="srfc zap",
+        description="ZAP against one explicitly authorized public HTTP(S) origin.",
+    )
+    parser.add_argument("url", help="Exact public HTTP(S) seed URL")
+    parser.add_argument("--authorized", action="store_true", help="Confirm permission to actively assess this origin")
+    parser.add_argument("--profile", choices=["broad"], default="broad")
+    parser.add_argument("--max-requests", type=int, default=300)
+    parser.add_argument("--seconds", type=int, default=180)
+    parser.add_argument("-o", "--output", type=Path, default=Path("srfc-zap-report"))
+    args = parser.parse_args(argv)
+    if not args.authorized:
+        parser.error("--authorized is required; scan only an origin you own or may assess")
+    if not 50 <= args.max_requests <= 2000:
+        parser.error("--max-requests must be between 50 and 2000")
+    if not 60 <= args.seconds <= 900:
+        parser.error("--seconds must be between 60 and 900")
+    try:
+        target = external_target(args.url)
+        addresses = target_addresses(target)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    timestamp = datetime.now(timezone.utc).isoformat()
+    host = urllib.parse.urlsplit(target).hostname
+    report = {
+        "schema_version": 1, "started_at": timestamp, "finished_at": timestamp,
+        "scope": {
+            "seeds": [host], "active": True, "dast_target": safe_url(target), "external_dast": True,
+        },
+        "summary": {"candidates": 0, "hosts_with_public_addresses": 0, "open_tcp_endpoints": 0,
+                    "tcp_endpoints_checked": 0, "deferred_hosts": 0},
+        "assets": [], "ip_inventory": [], "dns_records": [], "deferred_candidates": [], "sources": [],
+        "warnings": [], "limitations": [
+            "DAST is restricted to the exact authorized origin, but subpaths on that origin are in scope.",
+            "The public target must resolve only to globally routable addresses.",
+            "Command execution, out-of-band callbacks, exploit confirmation and credential submission are not enabled.",
+            "Authenticated workflows, anti-automation controls and client-only business logic may not be covered.",
+            "Scanner alerts require independent validation; absence of alerts does not establish safety.",
+            "Raw bodies, credentials, cookies, payloads and query values are omitted from evidence.",
+        ],
+        "dast": {
+            "profile": args.profile, "target": safe_url(target), "status": "not_started", "alerts": [],
+            "limits": {"max_requests": args.max_requests, "seconds": args.seconds},
+        },
+    }
+    code = 0
+    try:
+        run_external(target, addresses, args.max_requests, args.seconds, report)
+    except KeyboardInterrupt:
+        report["warnings"].append("External DAST interrupted")
+        report["dast"]["status"] = "interrupted"
+        code = 130
+    except (RuntimeError, OSError, ValueError, KeyError) as exc:
+        report["warnings"].append(f"External DAST failed ({type(exc).__name__}); no complete coverage.")
+        if isinstance(exc, RuntimeError):
+            report["warnings"].append(str(exc))
+        report["dast"]["status"] = "failed"
+        code = 1
+    report["finished_at"] = datetime.now(timezone.utc).isoformat()
+    save_reports(report, args.output)
+    print(f"HTML: {args.output / 'report.html'}")
+    print(f"DAST: {report['dast']['status']}; {len(report['dast']['alerts'])} unverified scanner alert(s)")
+    for warning in report["warnings"]:
+        print(f"warning: {warning}", file=sys.stderr)
+    return code or (2 if report["warnings"] else 0)
 
 
 def main(argv=None):

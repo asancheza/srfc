@@ -58,6 +58,7 @@ def render_html(report: dict) -> str:
     snapshot = datetime.fromisoformat(report["finished_at"]).strftime("%d %b %Y / %H:%M UTC")
     active = scope["active"]
     mode = ("Synthetic demo" if report.get("demo") else "Isolated local lab" if scope.get("lab")
+            else "Authorized DAST" if scope.get("external_dast")
             else "Active checks" if active else "Passive discovery")
     rows = []
     details = []
@@ -293,8 +294,15 @@ def render_html(report: dict) -> str:
             + '</tbody></table></div>'
             + (
                 f'<h3>OWASP ZAP / {escape(dast["status"])}</h3>'
-                '<p class="panel-note">Isolated local Juice Shop only. Findings below are scanner alerts, '
-                'not independently confirmed vulnerabilities.</p><div class="table-wrap"><table><thead>'
+                + (
+                    f'<p class="panel-note">Authorized target: '
+                    f'<span class="mono">{escape(dast.get("target", ""))}</span>. '
+                    'Findings below are scanner alerts, not independently confirmed vulnerabilities.</p>'
+                    if scope.get("external_dast") else
+                    '<p class="panel-note">Isolated local Juice Shop only. Findings below are scanner alerts, '
+                    'not independently confirmed vulnerabilities.</p>'
+                )
+                + '<div class="table-wrap"><table><thead>'
                 '<tr><th>RULE</th><th>ENGINE RISK</th><th>ENGINE CONFIDENCE</th><th>CLASSIFICATION</th><th>URL</th>'
                 '</tr></thead><tbody>'
                 + (alert_rows or '<tr><td colspan="5">No selected-rule alert recorded; coverage may be incomplete.</td></tr>')

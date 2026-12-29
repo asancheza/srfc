@@ -65,6 +65,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "lab":
         from .lab import main as lab_main
         return lab_main(argv[1:])
+    if argv and argv[0] == "zap":
+        from .lab import zap_main
+        return zap_main(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.active and not args.authorized:

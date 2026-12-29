@@ -166,6 +166,20 @@ Una alerta de ZAP queda como no verificada; un 500 o una reflexion no se
 convierten en vulnerabilidad confirmada. Ausencia de alertas no significa que
 el objetivo sea seguro. Los informes de laboratorio no se publican.
 
+Para evaluar una web publica que poseas o estes autorizado a comprobar:
+
+```sh
+python3 -m srfc zap https://app.example/ --authorized \
+  --max-requests 300 --seconds 180 -o informe-zap
+```
+
+`srfc zap` acepta cualquier dominio HTTP(S) con direccion publica. Rechaza
+origenes que mezclen direcciones publicas y privadas, no admite credenciales
+embebidas en la URL y fija el contexto al esquema, host y puerto exactos. No se
+amplia a subdominios ni se siguen destinos externos. La opcion `--authorized`
+es obligatoria. La URL y sus subrutas son el alcance declarado; necesitas permiso
+para ambas. Se aplican los mismos limites y reglas in-band del perfil `broad`.
+
 ## Que obtiene y que no
 
 - Nombres concretos en certificados publicos y direcciones DNS actuales.
