@@ -167,26 +167,26 @@ def render_pdf_html(report: dict) -> str:
     inventory = report.get("ip_inventory", build_ip_inventory(report))
     dns_types = {number: name for name, number in DNS_TYPES.items()}
     styles = """
-    @page { size: A4; margin: 13mm 12mm 15mm; }
+    @page { size: A4; margin: 0; background: #080d17; }
     * { box-sizing: border-box; }
     html, body { margin: 0; background: #080d17; color: #e8edf7; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 9.2pt; line-height: 1.45; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-    body { counter-reset: pages; }
+    body { counter-reset: pages; min-height: 297mm; padding: 0; background: #080d17; }
     h1, h2, h3, p { margin-top: 0; }
     h1 { margin: 4mm 0 2mm; font-size: 28pt; line-height: 1.05; letter-spacing: -1px; }
     h2 { margin: 0 0 4mm; font-size: 15pt; color: #f8faff; letter-spacing: -.25px; }
     h3 { margin: 0 0 2mm; font-size: 10.5pt; color: #cbd4e8; }
     .kicker, .eyebrow { color: #8f9cff; font-size: 7.5pt; letter-spacing: 1.5px; text-transform: uppercase; font-weight: 700; }
     .muted { color: #8f9bb0; }
-    .cover { min-height: 235mm; padding: 18mm 10mm 12mm; position: relative; border: 1px solid #28334d; border-radius: 4mm; background: linear-gradient(145deg, #0b1424, #11142a 68%, #151124); break-after: page; }
+    .cover { min-height: 297mm; padding: 24mm 20mm 18mm; position: relative; border: 0; background: linear-gradient(145deg, #0b1424, #11142a 68%, #151124); break-after: page; }
     .brand { display: inline-flex; align-items: center; gap: 3mm; color: #fff; font-weight: 700; font-size: 15pt; }
     .brand-mark { width: 10mm; height: 10mm; display: inline-grid; place-items: center; border-radius: 2.5mm; background: #665de2; color: #fff; font: italic 20pt Georgia, serif; }
     .cover-main { margin-top: 42mm; }
     .cover-target { font: 14pt ui-monospace, SFMono-Regular, Menlo, monospace; color: #b8c1ff; word-break: break-word; }
     .cover-note { width: 75%; margin-top: 6mm; color: #9ca8bd; font-size: 11pt; }
-    .cover-meta { position: absolute; left: 10mm; right: 10mm; bottom: 12mm; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4mm; border-top: 1px solid #323d59; padding-top: 5mm; }
+    .cover-meta { position: absolute; left: 20mm; right: 20mm; bottom: 18mm; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4mm; border-top: 1px solid #323d59; padding-top: 5mm; }
     .cover-meta b { display: block; color: #dce3f4; font-size: 8pt; }
     .cover-meta span { color: #8e9ab0; font-size: 8pt; }
-    .section { margin-bottom: 9mm; break-inside: auto; }
+    .section { min-height: 297mm; margin: 0; padding: 18mm 14mm 14mm; background: #080d17; break-inside: auto; }
     .page-section { break-before: page; }
     .section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8mm; border-bottom: 1px solid #2b354e; padding-bottom: 2.5mm; margin-bottom: 4mm; }
     .section-head h2 { margin: 0; }

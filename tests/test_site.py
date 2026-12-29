@@ -44,7 +44,7 @@ class SiteTests(unittest.TestCase):
     def test_pdf_renderer_uses_dedicated_dark_layout_sections(self):
         report = demo_report()
         document = render_pdf_html(report)
-        self.assertIn("@page { size: A4;", document)
+        self.assertIn("@page { size: A4; margin: 0;", document)
         self.assertIn("Executive summary", document)
         self.assertIn("Assets and IP inventory", document)
         self.assertIn("DNS and discovery sources", document)
