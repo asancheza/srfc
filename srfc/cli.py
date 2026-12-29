@@ -1,6 +1,7 @@
 import argparse
 import math
 import sys
+import urllib.parse
 from pathlib import Path
 
 from . import __version__
@@ -9,6 +10,7 @@ from .core import inventory, is_ip, normalize_host
 from .enrich import build_ip_inventory, enrich_report
 from .nmap import enrich_services, find_nmap
 from .report import save_reports
+from .web import enrich_web, normalize_url
 
 
 def parse_ports(value: str) -> list[int]:
@@ -48,6 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-enrich", action="store_true", help="Skip Google Public DNS, RIPEstat and RDAP enrichment")
     parser.add_argument("--company", action="store_true", help="Collect domain RDAP and DMARC/MTA-STS/TLS-RPT DNS policies")
     parser.add_argument("--company-web", action="store_true", help="Also fetch up to five public HTTPS pages per seed for organization metadata and published role mailboxes")
+    parser.add_argument("--web", action="store_true", help="Bounded same-origin login/link/form discovery; never submits forms")
+    parser.add_argument("--web-url", action="append", default=[], help="Explicit HTTP(S) entry URL on a seed host (requires --web)")
     parser.add_argument("--wordlist", type=Path, help="Optional DNS labels, one per line; # comments supported")
     parser.add_argument("--max-hosts", type=int, default=100, help="Maximum hosts including seeds (default: 100)")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent workers, 1-32 (default: 8)")
@@ -57,6 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "lab":
+        from .lab import main as lab_main
+        return lab_main(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.active and not args.authorized:
@@ -65,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--include-discovered requires --active")
     if args.nmap and not args.active:
         parser.error("--nmap requires --active --authorized")
+    if args.web and not args.active:
+        parser.error("--web requires --active --authorized")
+    if args.web_url and not args.web:
+        parser.error("--web-url requires --web")
     if not 1 <= args.workers <= 32:
         parser.error("--workers must be between 1 and 32")
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120:
@@ -73,6 +85,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--nmap-timeout must be between 1 and 600 seconds")
     try:
         seeds = list(dict.fromkeys(normalize_host(target) for target in args.targets))
+        web_urls = [normalize_url(url) for url in args.web_url]
+        if any(urllib.parse.urlsplit(url).hostname not in seeds for url in web_urls):
+            parser.error("--web-url host must be an explicit seed target; redirects never authorize another origin")
+        if args.web and not web_urls:
+            web_urls = [normalize_url(f"https://[{seed}]/" if ":" in seed else f"https://{seed}/")
+                        for seed in seeds]
         if not len(seeds) <= args.max_hosts <= 10000:
             parser.error("--max-hosts must cover all seed targets and be at most 10000")
         labels = []
@@ -118,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
             enrich_report(report, args.timeout, args.workers, progress)
         if args.company or args.company_web:
             company_context(report, args.timeout, args.company_web, progress)
+        if args.web:
+            enrich_web(report, list(dict.fromkeys(web_urls)))
         save_reports(report, args.output)
     except KeyboardInterrupt:
         print("srfc: interrupted; no complete report produced", file=sys.stderr)

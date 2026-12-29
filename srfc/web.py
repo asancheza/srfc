@@ -1,0 +1,248 @@
+import base64
+import http.client
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from collections import deque
+from html.parser import HTMLParser
+
+from .core import PinnedHTTPConnection, PinnedHTTPSConnection, normalize_host, resolve_host
+
+
+BODY_LIMIT = 512 * 1024
+SENSITIVE_ROUTE = re.compile(
+    r"(?:logout|signout|delete|remove|destroy|checkout|payment|purchase|unsubscribe|"
+    r"reset|recover|forgot|register|signup)", re.I,
+)
+SENSITIVE_QUERY = re.compile(r"(?:token|secret|password|session|code|state|action|command|delete)", re.I)
+AUTH_ROUTE = re.compile(r"(?:login|signin|sign-in|oauth|saml|authorize|sso)", re.I)
+
+
+def normalize_url(value: str) -> str:
+    parts = urllib.parse.urlsplit(value)
+    if len(value) > 8192 or parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+        raise ValueError("Expected an HTTP(S) URL without embedded credentials")
+    host = normalize_host(parts.hostname)
+    port = parts.port
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Invalid web port")
+    authority = f"[{host}]" if ":" in host else host
+    default = 443 if parts.scheme == "https" else 80
+    if port and port != default:
+        authority += f":{port}"
+    if any(ord(char) < 32 for char in value) or "\\" in value:
+        raise ValueError("Invalid URL characters")
+    return urllib.parse.urlunsplit((parts.scheme, authority, parts.path or "/", parts.query, ""))
+
+
+def origin(value: str) -> tuple:
+    parts = urllib.parse.urlsplit(value)
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def safe_url(value: str) -> str:
+    parts = urllib.parse.urlsplit(normalize_url(value))
+    path = "/".join(
+        "[redacted]" if len(segment) > 32 or "@" in urllib.parse.unquote(segment) else segment
+        for segment in parts.path.split("/")
+    )
+    query = urllib.parse.urlencode([
+        (key if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) else "parameter", "[redacted]")
+        for key, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
+    ])
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, ""))
+
+
+def _read_public_url(url: str, timeout: float) -> tuple[bytes, dict]:
+    parts = urllib.parse.urlsplit(normalize_url(url))
+    asset = resolve_host(parts.hostname, ["web_scope"])
+    if not asset["addresses"]:
+        raise OSError("No globally routable address for web target")
+    address = asset["addresses"][0]
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    connection_type = PinnedHTTPSConnection if parts.scheme == "https" else PinnedHTTPConnection
+    connection = connection_type(parts.hostname, address, port, timeout)
+    try:
+        connection.request("GET", urllib.parse.urlunsplit(("", "", parts.path, parts.query, "")),
+                           headers={"User-Agent": "srfc/web-discovery", "Accept-Encoding": "identity"})
+        response = connection.getresponse()
+        body = response.read(BODY_LIMIT + 1)
+        if len(body) > BODY_LIMIT:
+            raise OSError("Web response exceeded 512 KiB")
+        if response.getheader("Content-Encoding", "identity").lower() != "identity":
+            raise OSError("Unsupported compressed web response")
+        return body, {
+            "status": response.status,
+            "content_type": response.getheader("Content-Type", "").split(";")[0].lower(),
+            "bytes": len(body), "location": response.getheader("Location"),
+        }
+    finally:
+        connection.close()
+
+
+def read_public_url(url: str, timeout: float) -> tuple[bytes, dict]:
+    with tempfile.TemporaryFile() as output:
+        try:
+            process = subprocess.run(
+                [sys.executable, "-m", "srfc.web"],
+                input=json.dumps({"url": normalize_url(url), "timeout": timeout}).encode(),
+                stdout=output, stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OSError("Web fetch exceeded its wall-clock deadline") from exc
+        if process.returncode:
+            raise OSError("Web fetch failed")
+        output.seek(0)
+        data = output.read(BODY_LIMIT * 2 + 1)
+        if len(data) > BODY_LIMIT * 2:
+            raise OSError("Web fetch output exceeded its limit")
+        result = json.loads(data)
+        return base64.b64decode(result["body"], validate=True), result["metadata"]
+
+
+class LoginPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.forms = []
+        self.form = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a" and attrs.get("href") and len(self.links) < 200:
+            self.links.append(attrs["href"])
+        elif tag == "form" and len(self.forms) < 20:
+            method = attrs.get("method", "get").upper()
+            self.form = {"action": attrs.get("action", ""), "method": method if method in {"GET", "POST"} else "OTHER",
+                         "input_types": []}
+            self.forms.append(self.form)
+        elif tag == "input" and self.form is not None and len(self.form["input_types"]) < 100:
+            kind = attrs.get("type", "text").lower()
+            self.form["input_types"].append(kind if kind in {
+                "text", "password", "email", "hidden", "submit", "button", "checkbox",
+                "radio", "number", "tel", "url", "search", "file",
+            } else "other")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.form = None
+
+
+def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, seconds=30) -> dict:
+    seed = normalize_url(seed)
+    allowed = origin(seed)
+    base = urllib.parse.urlunsplit((*urllib.parse.urlsplit(seed)[:2], "/", "", ""))
+    queue = deque([(seed, 0), (urllib.parse.urljoin(base, "robots.txt"), 0),
+                   (urllib.parse.urljoin(base, "sitemap.xml"), 0)])
+    result = {"seed": safe_url(seed), "pages": [], "logins": [], "external_auth": [],
+              "errors": [], "requests": 0, "limited": False}
+    visited = set()
+    deadline = time.monotonic() + seconds
+
+    def enqueue(raw, current, level):
+        try:
+            url = normalize_url(urllib.parse.urljoin(current, raw))
+            if origin(url) != allowed:
+                if AUTH_ROUTE.search(url):
+                    candidate = {"url": safe_url(url), "source": safe_url(current),
+                                 "status": "external_reference_not_visited"}
+                    if candidate not in result["external_auth"] and len(result["external_auth"]) < 100:
+                        result["external_auth"].append(candidate)
+                return
+            parts = urllib.parse.urlsplit(url)
+            keys = urllib.parse.parse_qs(parts.query, max_num_fields=100)
+            if SENSITIVE_ROUTE.search(urllib.parse.unquote(parts.path)) or any(SENSITIVE_QUERY.search(k) for k in keys):
+                return
+            if level <= depth and url not in visited:
+                if len(queue) < max_pages * 4:
+                    queue.append((url, level))
+                else:
+                    result["limited"] = True
+        except ValueError:
+            result["errors"].append({"url": safe_url(current), "error": "Invalid linked URL omitted"})
+
+    while queue and result["requests"] < max_pages and time.monotonic() < deadline:
+        url, level = queue.popleft()
+        if url in visited:
+            continue
+        visited.add(url)
+        parts = urllib.parse.urlsplit(url)
+        if SENSITIVE_ROUTE.search(urllib.parse.unquote(parts.path)):
+            continue
+        result["requests"] += 1
+        try:
+            body, metadata = fetch(url, min(5, max(0.1, deadline - time.monotonic())))
+            if len(body) > BODY_LIMIT:
+                raise OSError("Web response exceeded 512 KiB")
+            page = {"url": safe_url(url), **{key: metadata[key] for key in ["status", "content_type", "bytes"]}}
+            result["pages"].append(page)
+            if 300 <= metadata["status"] < 400 and metadata.get("location"):
+                enqueue(metadata["location"], url, level)
+                continue
+            if not 200 <= metadata["status"] < 300:
+                continue
+            if parts.path.endswith("robots.txt"):
+                for line in body.decode("utf-8", errors="replace").splitlines():
+                    if line.lower().startswith("sitemap:"):
+                        enqueue(line.split(":", 1)[1].strip(), url, level + 1)
+            elif "xml" in metadata["content_type"] or parts.path.endswith(".xml"):
+                if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
+                    raise ValueError("Sitemap entities and DTDs are forbidden")
+                for element in ET.fromstring(body).iter():
+                    if element.tag.rsplit("}", 1)[-1] == "loc" and element.text:
+                        enqueue(element.text, url, level + 1)
+            elif metadata["content_type"] in {"text/html", "application/xhtml+xml"}:
+                parser = LoginPage()
+                parser.feed(body.decode("utf-8", errors="replace"))
+                for form in parser.forms:
+                    action = normalize_url(urllib.parse.urljoin(url, form["action"] or url))
+                    if "password" in form["input_types"]:
+                        result["logins"].append({
+                            "url": safe_url(url), "action": safe_url(action), "method": form["method"],
+                            "input_types": form["input_types"], "submitted": False,
+                            "action_in_scope": origin(action) == allowed,
+                        })
+                for link in parser.links:
+                    enqueue(link, url, level + 1)
+        except (OSError, ValueError, http.client.HTTPException, ET.ParseError):
+            result["errors"].append({"url": safe_url(url), "error": "Fetch or parse failed; response not retained"})
+    result["limited"] = result["limited"] or bool(queue)
+    return result
+
+
+def enrich_web(report: dict, urls: list[str], max_pages: int = 20) -> None:
+    started = time.monotonic()
+    sites = []
+    requests = 0
+    for url in urls:
+        remaining = 30 - (time.monotonic() - started)
+        if requests >= max_pages or remaining <= 0:
+            report["warnings"].append("Web discovery reached its global request/time budget")
+            break
+        site = discover_site(url, max_pages=max_pages - requests, seconds=remaining)
+        sites.append(site)
+        report["sources"].append({"type": "web_discovery", "domain": urllib.parse.urlsplit(url).hostname,
+                                  "status": "partial" if site["errors"] or site["limited"] else "ok"})
+        requests += site["requests"]
+        if site["errors"] or site["limited"]:
+            report["warnings"].append(f"Web discovery incomplete for {site['seed']}")
+    report["web"] = {"sites": sites, "requests": requests, "javascript": False}
+    report["scope"]["web_discovery"] = {"max_requests": max_pages, "seconds": 30, "depth": 2}
+    report["limitations"].append(
+        "Web discovery sends bounded GET requests within each exact origin, never submits forms, "
+        "and does not execute JavaScript. SPA login forms can remain undiscovered. Bodies and input values are not exported."
+    )
+
+
+if __name__ == "__main__":
+    try:
+        request = json.loads(sys.stdin.buffer.read(16384))
+        body, metadata = _read_public_url(request["url"], request["timeout"])
+        print(json.dumps({"body": base64.b64encode(body).decode(), "metadata": metadata}))
+    except (OSError, ValueError, http.client.HTTPException):
+        sys.exit(2)

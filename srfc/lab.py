@@ -1,0 +1,609 @@
+import argparse
+import base64
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .report import save_reports
+from .web import BODY_LIMIT, LoginPage, safe_url
+
+
+ZAP_IMAGE = "ghcr.io/zaproxy/zaproxy:stable"
+APP_IMAGE = "bkimminich/juice-shop:latest"
+LAB_URL = "http://juice.lab:3000"
+SCAN_URL = LAB_URL + "/rest/products/search?q=apple"
+RULES = {"sqli": {"40018": "SQL injection"},
+         "reflected-xss": {"40012": "Reflected XSS"}}
+BROAD_RULES = {
+    "0": "Directory browsing",
+    "6": "Path traversal",
+    "10045": "Source code disclosure",
+    "20019": "External redirect",
+    "40003": "CRLF injection",
+    "40008": "Parameter tampering",
+    "40009": "Server side include",
+    "40012": "Reflected XSS",
+    "40013": "Session fixation",
+    "40014": "Persistent XSS",
+    "40016": "Persistent XSS",
+    "40017": "Persistent XSS",
+    "40018": "SQL injection",
+    "40019": "SQL injection - MySQL",
+    "40020": "SQL injection - Hypersonic",
+    "40021": "SQL injection - Oracle",
+    "40022": "SQL injection - PostgreSQL",
+    "40024": "SQL injection - SQLite",
+    "40026": "DOM XSS",
+    "40027": "SQL injection - Microsoft SQL Server",
+    "40032": ".htaccess information leak",
+    "40042": "Spring Actuator information leak",
+    "90021": "XPath injection",
+    "90023": "XML external entity",
+    "90024": "Padding oracle",
+    "90028": "Insecure HTTP method",
+}
+BROAD_CORE = {"6", "40012", "40018", "20019"}
+SPEC_URLS = (
+    LAB_URL + "/api-docs/swagger.json",
+    LAB_URL + "/swagger.json",
+    LAB_URL + "/openapi.json",
+    LAB_URL + "/api/swagger.json",
+    LAB_URL + "/swagger.yml",
+    LAB_URL + "/swagger.yaml",
+)
+SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()/_,'\"::-]{0,90}")
+
+
+EXEC_HTTP = r"""
+import base64, json, sys, http.client
+req = json.loads(sys.stdin.read())
+conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=req["timeout"])
+try:
+    conn.request(req["method"], req["path"], body=base64.b64decode(req["body"]), headers=req["headers"])
+    resp = conn.getresponse()
+    data = resp.read(req["limit"] + 1)
+    if len(data) > req["limit"]:
+        sys.exit(3)
+    json.dump({"status": resp.status, "type": resp.getheader("Content-Type", ""),
+               "body": base64.b64encode(data).decode()}, sys.stdout)
+finally:
+    conn.close()
+"""
+
+
+def docker(*args, environment=None):
+    try:
+        return subprocess.run(
+            ["docker", *args], capture_output=True, text=True, timeout=45, check=True,
+            env=environment,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Docker operation failed ({args[0]}); check Docker and locally installed images") from exc
+
+
+def assert_unpublishable(container):
+    config = json.loads(docker("inspect", container))[0]
+    if config["HostConfig"].get("PortBindings") or any((config["NetworkSettings"].get("Ports") or {}).values()):
+        raise RuntimeError("Lab container published a host port")
+    if config["HostConfig"].get("Privileged") or config["HostConfig"].get("NetworkMode") == "host":
+        raise RuntimeError("Lab container has a forbidden network or privilege mode")
+
+
+def exec_http(container, method, path, headers=None, body=b"", timeout=20, limit=4 * 1024 * 1024):
+    payload = json.dumps({
+        "method": method, "path": path, "headers": headers or {},
+        "body": base64.b64encode(body).decode(), "timeout": timeout, "limit": limit,
+    })
+    try:
+        completed = subprocess.run(
+            ["docker", "exec", "-i", container, "python3", "-c", EXEC_HTTP],
+            input=payload, capture_output=True, text=True, timeout=timeout + 5, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Container HTTP call exceeded its deadline") from exc
+    if completed.returncode or not completed.stdout:
+        raise RuntimeError("Container HTTP call failed")
+    result = json.loads(completed.stdout)
+    content_type = result["type"].split(";")[0].strip().lower()
+    if not re.fullmatch(r"[a-z0-9!#$&^_.+-]{1,64}/[a-z0-9!#$&^_.+-]{1,64}", content_type):
+        content_type = "application/octet-stream"
+    return result["status"], base64.b64decode(result["body"]), content_type
+
+
+def api(container, key, component, kind, operation, **params):
+    status, body, _ = exec_http(
+        container, "POST", f"/JSON/{component}/{kind}/{operation}/",
+        headers={"X-ZAP-API-Key": key, "Content-Type": "application/x-www-form-urlencoded"},
+        body=urllib.parse.urlencode(params).encode(), timeout=30,
+    )
+    if status != 200:
+        raise RuntimeError(f"Scanner API failed: {component}/{operation} (HTTP {status})")
+    result = json.loads(body)
+    if {"code", "message"} <= result.keys() and "Result" not in result:
+        code = str(result["code"])
+        code = code if re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", code) else "unknown"
+        raise RuntimeError(f"Scanner API failed: {component}/{operation} ({code})")
+    return result
+
+
+def guard_status(container, key):
+    status, body, _ = exec_http(
+        container, "GET", "/__srfc_guard__/status", headers={"X-Srfc-Key": key}, timeout=5, limit=4096,
+    )
+    if status != 200:
+        raise RuntimeError("Guard status rejected the control key")
+    return json.loads(body)
+
+
+def guard_control(container, key, operation):
+    status, body, _ = exec_http(
+        container, "POST", f"/__srfc_guard__/{operation}", headers={"X-Srfc-Key": key}, timeout=5, limit=4096,
+    )
+    if status != 200:
+        raise RuntimeError("Guard control rejected the control key")
+    return json.loads(body)
+
+
+def fetch_guard(container, url, timeout):
+    status, body, content_type = exec_http(container, "GET", url, timeout=timeout, limit=BODY_LIMIT)
+    return body, {"status": status, "content_type": content_type, "bytes": len(body)}
+
+
+def configure_zap(container, key, rules, broad, seconds):
+    def action(component, operation, **params):
+        return api(container, key, component, "action", operation, **params)
+
+    action("network", "setHttpProxy", host="srfc.guard", port=8080)
+    exclusions = api(container, key, "network", "view", "getHttpProxyExclusions").get("getHttpProxyExclusions") or []
+    if isinstance(exclusions, dict):
+        exclusions = [exclusions]
+    for exclusion in exclusions:
+        host = exclusion.get("host") if isinstance(exclusion, dict) else None
+        if host:
+            action("network", "removeHttpProxyExclusion", host=host)
+    action("network", "setHttpProxyEnabled", enabled="true")
+    action("network", "setSocksProxyEnabled", enabled="false")
+    action("network", "setConnectionTimeout", timeout=8 if broad else 3)
+    if api(container, key, "network", "view", "isHttpProxyEnabled")["isHttpProxyEnabled"] != "true":
+        raise RuntimeError("ZAP did not enable the mandatory egress guard")
+    if not broad:
+        action("pscan", "disableAllScanners")
+    context = action("context", "newContext", contextName="srfc-lab")["contextId"]
+    action(
+        "context", "includeInContext", contextName="srfc-lab",
+        regex=r"http://juice\.lab:3000(?:/.*)?" if broad else r"http://juice\.lab:3000/rest/products/search(?:\?[^#]*)?",
+    )
+    action("context", "setContextInScope", contextName="srfc-lab", booleanInScope="true")
+    action(
+        "ascan", "addScanPolicy", scanPolicyName="srfc-lab",
+        attackStrength="MEDIUM" if broad else "LOW", alertThreshold="LOW" if broad else "MEDIUM",
+    )
+    action("ascan", "disableAllScanners", scanPolicyName="srfc-lab")
+    catalog = {
+        str(item["id"]) for item in api(container, key, "ascan", "view", "scanners", scanPolicyName="srfc-lab")["scanners"]
+    }
+    selected = [rule_id for rule_id in rules if rule_id in catalog]
+    if broad and not BROAD_CORE <= set(selected):
+        raise RuntimeError("The engine is missing required in-band detection rules")
+    if not broad and set(selected) != set(rules):
+        raise RuntimeError("The engine did not enable exactly the requested SQLi/XSS rules")
+    if selected:
+        action("ascan", "enableScanners", ids=",".join(selected), scanPolicyName="srfc-lab")
+    minutes = max(1, min(12, seconds // 60))
+    for operation, params in [
+        ("setOptionThreadPerHost", {"Integer": 1}),
+        ("setOptionTargetParamsInjectable", {"Integer": 19 if broad else 1}),
+        ("setOptionTargetParamsEnabledRPC", {"Integer": 0}),
+        ("setOptionHandleAntiCSRFTokens", {"Boolean": "true" if broad else "false"}),
+        ("setOptionMaxScanDurationInMins", {"Integer": minutes}),
+        ("setOptionMaxRuleDurationInMins", {"Integer": 1 if broad else 2}),
+    ]:
+        action("ascan", operation, **params)
+    scanners = api(container, key, "ascan", "view", "scanners", scanPolicyName="srfc-lab")["scanners"]
+    enabled = {str(item["id"]) for item in scanners if str(item.get("enabled")).lower() == "true"}
+    if enabled != set(selected):
+        raise RuntimeError("The engine did not enable the selected in-band rules")
+    passive = False
+    if broad:
+        try:
+            action("pscan", "enableAllScanners")
+            action("pscan", "setEnabled", enabled="true")
+            passive = True
+        except RuntimeError:
+            passive = False
+    return context, {rule_id: rules[rule_id] for rule_id in selected}, passive
+
+
+def sanitized_alert(alert, rules, response=None, allow_other=False):
+    identifier = str(alert.get("pluginId"))
+    if not re.fullmatch(r"\d{1,6}", identifier) or (identifier not in rules and not allow_other):
+        return None
+    name = rules.get(identifier)
+    if not name:
+        raw = str(alert.get("alert") or alert.get("name") or "")
+        name = raw if SAFE_NAME.fullmatch(raw) else "Scanner alert"
+    confidence = alert.get("confidence", "Unknown")
+    if confidence == "Confirmed":
+        confidence = "High (engine assertion; unverified)"
+    if confidence not in {"False Positive", "Low", "Medium", "High", "High (engine assertion; unverified)"}:
+        confidence = "Unknown"
+    risk = alert.get("risk", "Unknown")
+    method = str(alert.get("method") or "GET").upper()
+    if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}:
+        method = "GET"
+    try:
+        url = safe_url(alert.get("url") or LAB_URL + "/")
+    except ValueError:
+        url = LAB_URL + "/"
+    if urllib.parse.urlsplit(url).hostname != "juice.lab":
+        return None
+    return {
+        "rule_id": identifier, "name": name, "classification": "unverified_scanner_alert",
+        "risk": risk if risk in {"Informational", "Low", "Medium", "High"} else "Unknown",
+        "confidence": confidence,
+        "request": {"method": method, "url": url},
+        "response": response,
+        "evidence_note": "Query values, headers, cookies, credentials, payloads and bodies intentionally omitted.",
+    }
+
+
+def collect_alerts(container, key, rules, allow_other=False):
+    alerts = []
+    for start in range(0, 1000, 200):
+        page = api(container, key, "core", "view", "alerts", baseurl=LAB_URL, start=start, count=200)["alerts"]
+        alerts.extend(page)
+        if len(page) < 200:
+            break
+    result = []
+    for alert in alerts:
+        response = None
+        if alert.get("messageId") and not allow_other:
+            try:
+                message = api(container, key, "core", "view", "message", id=alert["messageId"])["message"]
+                status = re.match(r"HTTP/\S+\s+(\d{3})", message.get("responseHeader", ""))
+                response = {"status": int(status[1]) if status else None,
+                            "body_bytes_utf8": len(message.get("responseBody", "").encode())}
+            except (RuntimeError, KeyError, ValueError):
+                response = None
+        try:
+            result.append(sanitized_alert(alert, rules, response, allow_other))
+        except ValueError:
+            result.append(sanitized_alert({**alert, "url": LAB_URL + "/"}, rules, response, allow_other))
+    unique = []
+    seen = set()
+    order = {"High": 0, "Medium": 1, "Low": 2, "Informational": 3, "Unknown": 4}
+    for item in sorted(
+        (item for item in result if item),
+        key=lambda item: (0 if item["rule_id"] in rules else 1, order.get(item["risk"], 5)),
+    ):
+        identity = (item["rule_id"], item["request"]["method"], item["request"]["url"])
+        if identity not in seen:
+            seen.add(identity)
+            unique.append(item)
+    return unique[:80], max(0, len(unique) - 80)
+
+
+def discover(container, key, context, guard, guard_key, max_requests, deadline, warnings):
+    coverage = {"spider": "not_started", "ajax_spider": "not_started", "openapi": "not_found", "urls": 0}
+
+    def room():
+        status = guard_status(guard, guard_key)
+        return status["requests"] < int(max_requests * 0.35) and time.monotonic() < deadline - 90
+
+    if room():
+        try:
+            for operation, params in (
+                ("setOptionMaxDuration", {"Integer": 1}),
+                ("setOptionThreadCount", {"Integer": 1}),
+                ("setOptionMaxDepth", {"Integer": 5}),
+                ("setOptionProcessForm", {"Boolean": "true"}),
+            ):
+                try:
+                    api(container, key, "spider", "action", operation, **params)
+                except RuntimeError:
+                    continue
+            scan_id = api(
+                container, key, "spider", "action", "scan", url=LAB_URL,
+                contextName="srfc-lab", subtreeOnly="true",
+            )["scan"]
+            while room():
+                if int(api(container, key, "spider", "view", "status", scanId=scan_id)["status"]) >= 100:
+                    coverage["spider"] = "completed"
+                    break
+                time.sleep(2)
+            else:
+                coverage["spider"] = "budget"
+                try:
+                    api(container, key, "spider", "action", "stop", scanId=scan_id)
+                except RuntimeError:
+                    pass
+            if coverage["spider"] == "not_started":
+                coverage["spider"] = "completed"
+            urls = api(container, key, "spider", "view", "allUrls").get("allUrls") or []
+            coverage["urls"] = len(urls) if isinstance(urls, list) else 0
+        except (RuntimeError, KeyError, TypeError, ValueError):
+            coverage["spider"] = "unavailable"
+            warnings.append("Traditional spider did not run; active coverage uses the seeded site tree")
+    else:
+        coverage["spider"] = "skipped"
+    for spec in SPEC_URLS:
+        if not room():
+            break
+        try:
+            api(container, key, "openapi", "action", "importUrl", url=spec, contextId=context)
+            coverage["openapi"] = "imported"
+            break
+        except RuntimeError:
+            continue
+    if room():
+        try:
+            try:
+                api(container, key, "ajaxSpider", "action", "setOptionMaxDuration", Integer=1)
+            except RuntimeError:
+                pass
+            api(
+                container, key, "ajaxSpider", "action", "scan", url=LAB_URL,
+                contextName="srfc-lab", inScope="true", subtreeOnly="true",
+            )
+            while room():
+                if api(container, key, "ajaxSpider", "view", "status")["status"] != "running":
+                    coverage["ajax_spider"] = "completed"
+                    break
+                time.sleep(2)
+            else:
+                coverage["ajax_spider"] = "budget"
+                try:
+                    api(container, key, "ajaxSpider", "action", "stop")
+                except RuntimeError:
+                    pass
+            if coverage["ajax_spider"] == "not_started":
+                coverage["ajax_spider"] = "completed"
+        except (RuntimeError, KeyError, TypeError):
+            coverage["ajax_spider"] = "unavailable"
+            warnings.append("Browser spider did not run; client-rendered routes may be missed")
+    else:
+        coverage["ajax_spider"] = "skipped"
+    return coverage
+
+
+def run_lab(profile, max_requests, seconds, report):
+    prefix = "srfc-" + secrets.token_hex(5)
+    networks, containers = [], []
+    key, guard_key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    broad = profile == "broad"
+    environment = {**os.environ, "SRFC_GUARD_KEY": guard_key,
+                   "SRFC_MAX_REQUESTS": str(max_requests), "SRFC_SECONDS": str(seconds),
+                   "SRFC_GUARD_MODE": "broad" if broad else "narrow",
+                   "SRFC_MIN_INTERVAL": "0.2" if broad else "0.5"}
+    rules = BROAD_RULES if broad else {
+        rule_id: title for name, entries in RULES.items()
+        if profile in {name, "sqli-xss"} for rule_id, title in entries.items()
+    }
+    dast = report["dast"]
+    try:
+        images = {}
+        for image in [ZAP_IMAGE, APP_IMAGE]:
+            inspected = json.loads(docker("image", "inspect", image))[0]
+            images[image] = {"id": inspected["Id"], "digests": inspected.get("RepoDigests", [])}
+        dast["images"] = images
+        for suffix in ["app", "scan"]:
+            name = prefix + "-" + suffix
+            docker("network", "create", "--internal", "--label", f"srfc.lab={prefix}", name)
+            networks.append(name)
+            if not json.loads(docker("network", "inspect", name))[0]["Internal"]:
+                raise RuntimeError("Docker did not create an isolated internal network")
+
+        def start(suffix, image, *arguments, extra=(), memory="512m", pids=256):
+            name = prefix + "-" + suffix
+            containers.append(name)
+            docker("run", "-d", "--name", name, "--label", f"srfc.lab={prefix}",
+                   "--cap-drop=ALL", "--security-opt=no-new-privileges", f"--pids-limit={pids}",
+                   f"--memory={memory}", "--cpus=1", *extra, image, *arguments, environment=environment)
+            return name
+
+        start("app", APP_IMAGE, extra=("--network", networks[0], "--network-alias", "juice.lab"))
+        guard = start(
+            "guard", ZAP_IMAGE, "python3", "/lab_guard.py",
+            extra=("--network", networks[0],
+                   "-e", "SRFC_GUARD_KEY", "-e", "SRFC_MAX_REQUESTS", "-e", "SRFC_SECONDS",
+                   "-e", "SRFC_GUARD_MODE", "-e", "SRFC_MIN_INTERVAL",
+                   "--mount", f"type=bind,src={Path(__file__).with_name('lab_guard.py').resolve()},dst=/lab_guard.py,readonly"),
+        )
+        docker("network", "connect", "--alias", "srfc.guard", networks[1], guard)
+        zap = start(
+            "zap", ZAP_IMAGE, "/zap/zap.sh", "-daemon", "-host", "127.0.0.1", "-port", "8080",
+            "-config", f"api.key={key}", "-config", "api.addrs.addr.name=127.0.0.1",
+            "-config", "api.addrs.addr.regex=false", "-config", "start.checkForUpdates=false",
+            "-config", "start.checkAddonUpdates=false",
+            extra=("--network", networks[1]), memory="3g" if broad else "2g", pids=2048 if broad else 1024,
+        )
+        for name in (guard, zap):
+            assert_unpublishable(name)
+        ready_deadline = time.monotonic() + 150
+        while True:
+            try:
+                version = api(zap, key, "core", "view", "version")["version"]
+                _, metadata = fetch_guard(guard, SCAN_URL, 3)
+                if metadata["status"] == 200:
+                    break
+            except (OSError, ValueError, RuntimeError):
+                pass
+            if time.monotonic() >= ready_deadline:
+                states = []
+                for name in containers:
+                    try:
+                        running = json.loads(docker("inspect", name))[0]["State"].get("Running")
+                    except (RuntimeError, KeyError, IndexError):
+                        running = False
+                    states.append(f"{name.rsplit('-', 1)[-1]}={'up' if running else 'down'}")
+                raise RuntimeError("The isolated lab did not become ready within 150 seconds (" + ", ".join(states) + ")")
+            time.sleep(2)
+        context, rules, passive = configure_zap(zap, key, rules, broad, seconds)
+        dast["engine"] = {"name": "OWASP ZAP", "version": version, "rules": rules, "passive": passive}
+        if broad and not passive:
+            report["warnings"].append("Passive scanners were not enabled; header and cookie checks may be missing")
+        started = time.monotonic()
+        guard_control(guard, guard_key, "arm")
+        page_body, page = fetch_guard(guard, LAB_URL + "/", 5)
+        logins = []
+        if page["status"] == 200 and page["content_type"] in {"text/html", "application/xhtml+xml"}:
+            parser = LoginPage()
+            parser.feed(page_body.decode("utf-8", errors="replace"))
+            for form in parser.forms:
+                if "password" in form["input_types"]:
+                    logins.append({"url": safe_url(LAB_URL + "/"), "method": form["method"], "action": "",
+                                   "submitted": False, "input_types": form["input_types"]})
+        report["web"] = {"sites": [{
+            "seed": safe_url(LAB_URL + "/"), "pages": [{"url": safe_url(LAB_URL + "/"), **page}],
+            "logins": logins, "external_auth": [], "errors": [], "requests": 1, "limited": not broad,
+            "note": (
+                "Same-origin lab crawl. Client-only routes can still be missed. Payloads are not stored."
+                if broad else
+                "Static homepage only. SPA links and login forms are not executed or crawled."
+            ),
+        }], "javascript": broad, "requests": 1}
+        request = "GET /rest/products/search?q=apple HTTP/1.1\r\nHost: juice.lab:3000\r\nConnection: close\r\n\r\n"
+        before = guard_status(guard, guard_key)["requests"]
+        api(zap, key, "core", "action", "sendRequest", request=request, followRedirects="false")
+        if guard_status(guard, guard_key)["requests"] <= before:
+            raise RuntimeError("ZAP seed request did not traverse the mandatory guard")
+        if broad:
+            dast["coverage"] = discover(
+                zap, key, context, guard, guard_key, max_requests, started + seconds, report["warnings"],
+            )
+        scan_targets = [SCAN_URL] + ([LAB_URL] if broad else [])
+        scan_id = None
+        dast["status"] = "partial"
+        for index, target in enumerate(scan_targets):
+            if guard_status(guard, guard_key)["requests"] >= max_requests or time.monotonic() - started >= seconds:
+                dast["stop_reason"] = "request_or_time_budget"
+                break
+            scan_id = api(
+                zap, key, "ascan", "action", "scan", url=target,
+                recurse="true" if target == LAB_URL else "false", inScopeOnly="true",
+                scanPolicyName="srfc-lab", method="GET", contextId=context,
+            )["scan"]
+            reserve = int(max_requests * (0.65 if index == 0 and broad else 1))
+            finished = False
+            while time.monotonic() - started < seconds:
+                status = guard_status(guard, guard_key)
+                if status["requests"] >= max_requests or status["expired"] or status["requests"] >= reserve:
+                    if status["requests"] >= max_requests or status["expired"]:
+                        dast["stop_reason"] = "request_or_time_budget"
+                    break
+                progress = api(zap, key, "ascan", "view", "status", scanId=scan_id)["status"]
+                if int(progress) == 100:
+                    finished = True
+                    if index == len(scan_targets) - 1:
+                        dast["status"] = "completed"
+                    break
+                time.sleep(2)
+            else:
+                dast["stop_reason"] = "wall_clock_budget"
+            if not finished:
+                try:
+                    api(zap, key, "ascan", "action", "stop", scanId=scan_id)
+                except RuntimeError:
+                    report["warnings"].append("Could not confirm the scanner stop; the guard budget is already closed")
+            if dast.get("stop_reason"):
+                break
+        guard_control(guard, guard_key, "stop")
+        dast["guard"] = {k: v for k, v in guard_status(guard, guard_key).items() if k in {"requests", "blocked", "expired"}}
+        dast["alerts"], omitted = collect_alerts(zap, key, rules, allow_other=broad)
+        if omitted:
+            dast["alerts_omitted"] = omitted
+            report["warnings"].append(f"{omitted} additional scanner alerts omitted after deduplication")
+        dast["seconds"] = round(time.monotonic() - started, 2)
+        if dast["status"] != "completed":
+            report["warnings"].append("DAST stopped at its budget; coverage is incomplete")
+    finally:
+        cleanup_errors = []
+        for name in reversed(containers):
+            try:
+                docker("rm", "-f", name)
+            except RuntimeError:
+                cleanup_errors.append(name)
+        for name in reversed(networks):
+            try:
+                docker("network", "rm", name)
+            except RuntimeError:
+                cleanup_errors.append(name)
+        dast["cleanup"] = "failed" if cleanup_errors else "completed"
+        if cleanup_errors:
+            report["warnings"].append("Could not remove these exact lab resources: " + ", ".join(cleanup_errors))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="srfc lab", description="DAST only against a disposable isolated Juice Shop.")
+    parser.add_argument("--authorized", action="store_true", help="Explicitly authorize attack probes in the local lab")
+    parser.add_argument("--profile", required=True, choices=["sqli", "reflected-xss", "sqli-xss", "broad"])
+    parser.add_argument("--max-requests", type=int)
+    parser.add_argument("--seconds", type=int)
+    parser.add_argument("-o", "--output", type=Path, default=Path("srfc-lab-report"))
+    args = parser.parse_args(argv)
+    if not args.authorized:
+        parser.error("--authorized is required independently of inventory/Nmap authorization")
+    if args.profile == "broad":
+        args.max_requests = 800 if args.max_requests is None else args.max_requests
+        args.seconds = 600 if args.seconds is None else args.seconds
+        if not 50 <= args.max_requests <= 2000 or not 120 <= args.seconds <= 900:
+            parser.error("Broad lab coverage uses 50-2000 requests and 120-900 seconds")
+    else:
+        args.max_requests = 120 if args.max_requests is None else args.max_requests
+        args.seconds = 60 if args.seconds is None else args.seconds
+        if not 10 <= args.max_requests <= 300 or not 10 <= args.seconds <= 180:
+            parser.error("Use 10-300 requests and 10-180 seconds")
+    timestamp = datetime.now(timezone.utc).isoformat()
+    report = {
+        "schema_version": 1, "started_at": timestamp, "finished_at": timestamp,
+        "scope": {"seeds": ["juice.lab"], "active": True, "lab": True},
+        "summary": {"candidates": 0, "hosts_with_public_addresses": 0, "open_tcp_endpoints": 0,
+                    "tcp_endpoints_checked": 0, "deferred_hosts": 0},
+        "assets": [], "ip_inventory": [], "dns_records": [], "deferred_candidates": [], "sources": [],
+        "warnings": [], "limitations": [
+            "Disposable local lab only; no external hosts or origin-IP discovery.",
+            (
+                "Broad profile crawls same-origin Juice Shop and runs in-band rules plus passive checks. "
+                "Command execution, out-of-band callbacks, and exploit confirmation are not enabled."
+                if args.profile == "broad" else
+                "Only the Juice Shop search GET endpoint is actively tested; no auth, POST, payment, upload or mutation."
+            ),
+            (
+                "A browser spider may run inside the lab. Authenticated business-logic issues and client-only flows can still be missed."
+                if args.profile == "broad" else
+                "No JavaScript execution: SPA login forms and DOM-based XSS are not covered."
+            ),
+            "Scanner alerts require independent validation; absence of alerts does not establish safety.",
+            "This is not a complete Juice Shop challenge solver and does not extract flags or credentials.",
+            "Raw bodies, credentials, cookies, payloads and query values are omitted from evidence.",
+        ],
+        "dast": {"profile": args.profile, "status": "not_started", "alerts": [],
+                 "limits": {"max_requests": args.max_requests, "seconds": args.seconds, "requests_per_second": 2}},
+    }
+    code = 0
+    try:
+        run_lab(args.profile, args.max_requests, args.seconds, report)
+    except KeyboardInterrupt:
+        report["warnings"].append("Local DAST interrupted")
+        report["dast"]["status"] = "interrupted"
+        code = 130
+    except (RuntimeError, OSError, ValueError, KeyError) as exc:
+        report["warnings"].append(f"Local DAST failed ({type(exc).__name__}); no complete coverage.")
+        if isinstance(exc, RuntimeError):
+            report["warnings"].append(str(exc))
+        report["dast"]["status"] = "failed"
+        code = 1
+    report["finished_at"] = datetime.now(timezone.utc).isoformat()
+    save_reports(report, args.output)
+    print(f"HTML: {args.output / 'report.html'}")
+    print(f"DAST: {report['dast']['status']}; {len(report['dast']['alerts'])} unverified scanner alert(s)")
+    for warning in report["warnings"]:
+        print(f"warning: {warning}", file=sys.stderr)
+    return code or (2 if report["warnings"] else 0)

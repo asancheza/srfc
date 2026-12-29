@@ -57,7 +57,8 @@ def render_html(report: dict) -> str:
     target = ", ".join(scope["seeds"])
     snapshot = datetime.fromisoformat(report["finished_at"]).strftime("%d %b %Y / %H:%M UTC")
     active = scope["active"]
-    mode = "Synthetic demo" if report.get("demo") else "Active checks" if active else "Passive discovery"
+    mode = ("Synthetic demo" if report.get("demo") else "Isolated local lab" if scope.get("lab")
+            else "Active checks" if active else "Passive discovery")
     rows = []
     details = []
     for index, asset in enumerate(assets):
@@ -240,6 +241,70 @@ def render_html(report: dict) -> str:
             )
             + '</section>'
         )
+    web_html = ""
+    if report.get("web") or report.get("dast"):
+        page_rows = []
+        form_rows = []
+        dast = report.get("dast", {})
+        broad_lab = report.get("scope", {}).get("lab") and dast.get("profile") == "broad"
+        for site in report.get("web", {}).get("sites", []):
+            for page in site["pages"]:
+                page_rows.append(
+                    f'<tr><td class="mono">{escape(page["url"])}</td><td>{escape(page["status"])}</td>'
+                    f'<td>{escape(page["content_type"])}</td><td>{escape(page["bytes"])}</td></tr>'
+                )
+            for form in site["logins"]:
+                form_rows.append(
+                    f'<tr><td class="mono">{escape(form["url"])}</td><td class="mono">{escape(form["action"])}</td>'
+                    f'<td>{escape(form["method"])}</td><td>'
+                    f'{"Password field; values not stored" if broad_lab else "Password field; never submitted"}</td></tr>'
+                )
+        alert_rows = "".join(
+            f'<tr><td>{escape(item["name"])}</td><td>{escape(item["risk"])}</td>'
+            f'<td>{escape(item["confidence"])}</td><td>Unverified scanner alert</td>'
+            f'<td class="mono">{escape(item["request"]["url"])}</td></tr>'
+            for item in dast.get("alerts", [])
+        )
+        coverage = dast.get("coverage") or {}
+        coverage_note = (
+            f'<p class="detail-note">Discovery: spider {escape(str(coverage.get("spider", "n/a")))}, '
+            f'browser {escape(str(coverage.get("ajax_spider", "n/a")))}, '
+            f'OpenAPI {escape(str(coverage.get("openapi", "n/a")))}. '
+            'Command execution and out-of-band callbacks were not enabled.</p>'
+            if coverage else ""
+        )
+        web_html = (
+            '<section id="web" class="info-panel"><div class="panel-heading"><h2>Web discovery &amp; DAST</h2>'
+            f'<span class="subtle">{"ISOLATED LAB / IN-BAND" if broad_lab else "BOUNDED / NO FORM SUBMISSION"}</span></div>'
+            + (
+                '<p class="panel-note">Isolated same-origin lab crawl and in-band scanners. '
+                'Alerts are not confirmed vulnerabilities. Authenticated business logic can still be missed. '
+                'Payloads, cookies and bodies are omitted.</p>'
+                if broad_lab else
+                '<p class="panel-note">Same-origin GET discovery; external SSO references are not visited. '
+                'No JavaScript: SPA forms and DOM-based XSS may be missed. Query values and bodies are omitted.</p>'
+            )
+            + '<div class="table-wrap"><table><thead><tr><th>PAGE</th><th>STATUS</th><th>CONTENT TYPE</th><th>BYTES</th>'
+            '</tr></thead><tbody>'
+            + ("".join(page_rows) or '<tr><td colspan="4">No pages collected.</td></tr>')
+            + '</tbody></table></div><h3>Password forms</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>PAGE</th><th>ACTION</th><th>METHOD</th><th>OBSERVATION</th></tr></thead><tbody>'
+            + ("".join(form_rows) or '<tr><td colspan="4">No static password form observed; not proof of absence.</td></tr>')
+            + '</tbody></table></div>'
+            + (
+                f'<h3>OWASP ZAP / {escape(dast["status"])}</h3>'
+                '<p class="panel-note">Isolated local Juice Shop only. Findings below are scanner alerts, '
+                'not independently confirmed vulnerabilities.</p><div class="table-wrap"><table><thead>'
+                '<tr><th>RULE</th><th>ENGINE RISK</th><th>ENGINE CONFIDENCE</th><th>CLASSIFICATION</th><th>URL</th>'
+                '</tr></thead><tbody>'
+                + (alert_rows or '<tr><td colspan="5">No selected-rule alert recorded; coverage may be incomplete.</td></tr>')
+                + '</tbody></table></div>'
+                + coverage_note
+                if dast else ""
+            )
+            + '<details><summary>Scope, external auth references, errors &amp; redacted evidence</summary>'
+            f'<pre>{escape(json.dumps({"web": report.get("web"), "dast": dast}, indent=2))}</pre></details></section>'
+        )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -257,6 +322,7 @@ def render_html(report: dict) -> str:
         f'<a class="nav-item" href="#ip-inventory"><span class="nav-icon">:</span>IP inventory<span class="nav-count">{len(addresses)}</span></a>'
         '<a class="nav-item" href="#dns-records"><span class="nav-icon">@</span>DNS records</a>'
         + ('<a class="nav-item" href="#company"><span class="nav-icon">C</span>Organization &amp; contacts</a>' if company else "")
+        + ('<a class="nav-item" href="#web"><span class="nav-icon">W</span>Web &amp; DAST</a>' if web_html else "")
         +
         '<a class="nav-item" href="#sources"><span class="nav-icon">~</span>Discovery sources</a>'
         '<a class="nav-item" href="#scope"><span class="nav-icon">+</span>Scope &amp; limits</a>'
@@ -269,7 +335,8 @@ def render_html(report: dict) -> str:
         f'<div class="header-right"><span class="mode">{mode}</span><span class="avatar">S</span></div></header>'
         '<div class="page"><div class="page-heading"><div><div class="eyebrow">SURFACE INTELLIGENCE</div>'
         '<h1>External surface<span class="title-dot">.</span></h1>'
-        f'<p>Publicly observable assets for <strong>{escape(target)}</strong>. One snapshot, traceable evidence.</p>'
+        f'<p>{"Isolated lab observations" if scope.get("lab") else "Publicly observable assets"} for '
+        f'<strong>{escape(target)}</strong>. One snapshot, traceable evidence.</p>'
         '</div><div class="page-actions"><a class="button" download="ip-inventory.csv" '
         f'href="data:text/csv;base64,{encoded_csv}">IP inventory CSV</a>'
         '<a class="button" download="srfc-report.json" '
@@ -323,6 +390,7 @@ def render_html(report: dict) -> str:
         + ("".join(dns_rows) or '<tr><td colspan="4">No supplemental DNS records collected. See source status.</td></tr>')
         + '</tbody></table></div></section>'
         + company_html
+        + web_html
         +
         '<div class="lower-grid"><section class="info-panel" id="sources">'
         '<div class="panel-heading"><h2>Discovery sources</h2><span class="subtle">PROVENANCE</span></div>'
@@ -331,14 +399,15 @@ def render_html(report: dict) -> str:
         '</section><section class="info-panel" id="scope"><div class="panel-heading">'
         '<h2>Scope &amp; limits</h2><span class="subtle">EXPLICIT BOUNDARIES</span></div>'
         f'<p class="scope-target mono">{escape(target)}</p>'
-        '<p class="panel-note">No IP-range expansion. No redirect following. Non-public IPs are excluded.</p>'
+        '<p class="panel-note">No IP-range expansion. Built-in HTTP checks do not follow redirects. '
+        'Non-public IPs are excluded.</p>'
         '<details><summary>Full scope and settings</summary>'
         f'<pre>{escape(json.dumps(scope, indent=2))}</pre></details></section></div>'
         '<section class="info-panel" id="warnings"><div class="panel-heading"><h2>Observation log</h2>'
         f'<span class="subtle">{len(report["warnings"])} WARNINGS</span></div>'
         f'<ul class="log-list">{warning_items or "<li>No warnings reported.</li>"}</ul></section>'
         '<details class="info-panel"><summary>Discovered but deferred by host limit '
-        f'({summary["deferred_hosts"]})</summary><ul>{deferred or "<li>None.</li>"}</ul></details>'
+        f'({summary.get("deferred_hosts", 0)})</summary><ul>{deferred or "<li>None.</li>"}</ul></details>'
         f'<details class="info-panel"><summary>Coverage &amp; limitations</summary><ul>{limitations}</ul></details>'
         '<footer><span>srfc / external surface inventory</span>'
         '<span>Observations, not a vulnerability assessment.</span></footer></div></main>'

@@ -121,6 +121,51 @@ python3 -m venv .venv
 .venv/bin/srfc --help
 ```
 
+## Descubrimiento web acotado
+
+Solo con permiso explicito, y separado de Nmap y de `--company-web`:
+
+```sh
+python3 -m srfc tu-dominio.com --active --authorized --web -o informe
+python3 -m srfc tu-dominio.com --active --authorized --web \
+  --web-url https://tu-dominio.com/ -o informe
+```
+
+Hace GET dentro del origen exacto de cada URL, hasta 20 peticiones y 30 segundos.
+Sigue solo redirecciones de ese mismo origen. Registra formularios con campo
+password y referencias externas de login/SSO, sin visitarlas ni enviar formularios.
+No ejecuta JavaScript: un login renderizado por una SPA puede no aparecer.
+Omite rutas de logout, borrado, pago, registro y recuperacion. No exporta cuerpos,
+valores de campos ni parametros de consulta.
+
+## DAST local con OWASP ZAP
+
+No hay inyeccion contra objetivos externos. El unico perfil activo es un
+Juice Shop desechable, en redes Docker `--internal`, con ZAP y un proxy guardia.
+Ni la API de ZAP ni el guardia se publican en el host; el control usa `docker exec`
+hacia el loopback del contenedor. Requiere Docker y las imagenes locales
+`ghcr.io/zaproxy/zaproxy:stable` y `bkimminich/juice-shop:latest`.
+
+```sh
+python3 -m srfc lab --authorized --profile broad -o informe-lab
+python3 -m srfc lab --authorized --profile sqli-xss --max-requests 120 --seconds 60 -o informe-lab
+```
+
+Perfiles estrechos: `sqli` (regla 40018), `reflected-xss` (regla 40012) o
+`sqli-xss`. Esos solo prueban `GET /rest/products/search?q=`, a 2 peticiones
+por segundo, 10-300 peticiones y 10-180 segundos.
+
+`broad` rastrea el mismo origen dentro del laboratorio, importa OpenAPI si el
+objetivo la publica, puede lanzar el spider con navegador y activa reglas
+in-band (inyeccion SQL, XSS, path traversal, XXE, redireccion, CRLF y
+divulgacion) mas comprobaciones pasivas. Por defecto usa 800 peticiones y 600
+segundos; el maximo es 2000 y 900. No activa ejecucion de comandos, callbacks
+fuera de banda ni confirmacion de exploits. No extrae flags ni credenciales.
+Una SPA autenticada o un fallo de logica de negocio puede seguir sin salir.
+Una alerta de ZAP queda como no verificada; un 500 o una reflexion no se
+convierten en vulnerabilidad confirmada. Ausencia de alertas no significa que
+el objetivo sea seguro. Los informes de laboratorio no se publican.
+
 ## Que obtiene y que no
 
 - Nombres concretos en certificados publicos y direcciones DNS actuales.

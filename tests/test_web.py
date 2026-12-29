@@ -1,0 +1,176 @@
+import json
+import threading
+import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+
+from srfc.cli import main
+from srfc.lab import sanitized_alert
+from srfc.lab_guard import Budget, allowed_request, handler_for
+from srfc.report import render_html
+from srfc.web import _read_public_url, discover_site, safe_url
+
+
+HTML = """<!doctype html><html><body>
+<a href="/login">Sign in</a>
+<a href="https://idp.example/oauth/authorize?client_secret=hidden">SSO</a>
+<a href="/logout">Leave</a>
+<a href="https://evil.example/login">External login</a>
+<form action="/session" method="post">
+  <input type="hidden" name="csrf" value="secret-token">
+  <input type="password" name="password" value="do-not-keep">
+</form>
+</body></html>"""
+
+
+def fetch_factory(pages):
+    seen = []
+
+    def fetch(url, timeout):
+        seen.append(url)
+        if url not in pages:
+            raise OSError("not fixture")
+        body, status, content_type, location = pages[url]
+        return body, {"status": status, "content_type": content_type, "bytes": len(body), "location": location}
+
+    return seen, fetch
+
+
+class WebDiscoveryTests(unittest.TestCase):
+    def test_login_sso_and_sensitive_routes_stay_bounded(self):
+        home = "http://app.example/"
+        pages = {
+            home: (HTML.encode(), 200, "text/html", None),
+            "http://app.example/robots.txt": (b"User-agent: *\n", 200, "text/plain", None),
+            "http://app.example/sitemap.xml": (b"<urlset></urlset>", 200, "application/xml", None),
+            "http://app.example/login": (b"<html>login</html>", 200, "text/html", None),
+        }
+        seen, fetch = fetch_factory(pages)
+        result = discover_site(home, fetch=fetch, max_pages=10, seconds=5)
+        self.assertEqual(result["logins"], [{
+            "url": home, "action": "http://app.example/session", "method": "POST",
+            "input_types": ["hidden", "password"], "submitted": False, "action_in_scope": True,
+        }])
+        self.assertIn({"url": "https://idp.example/oauth/authorize?client_secret=%5Bredacted%5D",
+                       "source": home, "status": "external_reference_not_visited"}, result["external_auth"])
+        self.assertNotIn("http://app.example/logout", seen)
+        self.assertFalse(any("evil.example" in url for url in seen))
+        exported = json.dumps(result)
+        self.assertNotIn("secret-token", exported)
+        self.assertNotIn("do-not-keep", exported)
+        self.assertNotIn("hidden", exported.split("client_secret=")[-1])
+
+    def test_off_origin_redirect_and_sitemap_entities_are_rejected(self):
+        home = "http://app.example/"
+        seen, fetch = fetch_factory({
+            home: (b"", 302, "text/plain", "https://evil.example/login"),
+            "http://app.example/robots.txt": (b"", 404, "text/plain", None),
+            "http://app.example/sitemap.xml": (
+                b"<!DOCTYPE foo [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]><urlset><loc>&xxe;</loc></urlset>",
+                200, "application/xml", None,
+            ),
+        })
+        result = discover_site(home, fetch=fetch, max_pages=5, seconds=5)
+        self.assertFalse(any("evil.example" in url for url in seen))
+        self.assertTrue(result["errors"])
+        self.assertNotIn("root:", json.dumps(result))
+        self.assertNotIn("/etc/passwd", json.dumps(result))
+
+    def test_private_targets_and_query_values_are_not_exported(self):
+        with self.assertRaises(OSError):
+            _read_public_url("http://127.0.0.1/admin?password=secret", 1)
+        self.assertEqual(
+            safe_url("https://app.example/reset?password=secret&ok=1"),
+            "https://app.example/reset?password=%5Bredacted%5D&ok=%5Bredacted%5D",
+        )
+
+    def test_active_flags_are_independent(self):
+        with self.assertRaises(SystemExit):
+            main(["example.com", "--web"])
+        with self.assertRaises(SystemExit):
+            main(["lab", "--profile", "sqli"])
+
+
+class GuardTests(unittest.TestCase):
+    def test_request_allowlist(self):
+        headers = {"Content-Length": "0"}
+        self.assertTrue(allowed_request(
+            "GET", "http://juice.lab:3000/rest/products/search?q=apple", headers))
+        self.assertFalse(allowed_request(
+            "GET", "http://juice.lab:3000/rest/products/search?q=apple&token=secret", headers))
+        self.assertFalse(allowed_request("GET", "http://evil.test/", headers))
+        self.assertFalse(allowed_request("POST", "http://juice.lab:3000/rest/products/search?q=apple", headers))
+        self.assertTrue(allowed_request(
+            "POST", "http://juice.lab:3000/rest/user/login", {"Content-Length": "12"}, "broad"))
+        self.assertFalse(allowed_request(
+            "POST", "http://evil.test/login", {"Content-Length": "0"}, "broad"))
+        self.assertFalse(allowed_request(
+            "CONNECT", "http://juice.lab:3000/", {"Content-Length": "0"}, "broad"))
+        self.assertFalse(allowed_request(
+            "GET", "http://user:pass@juice.lab:3000/", {"Content-Length": "0"}, "broad"))
+
+    def test_live_guard_blocks_scope_and_budget(self):
+        budget = Budget(1, 5)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(budget, "control-secret"))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+
+        def request(method, path, headers=None):
+            connection = HTTPConnection("127.0.0.1", port, timeout=3)
+            connection.request(method, path, headers=headers or {})
+            response = connection.getresponse()
+            body = response.read()
+            connection.close()
+            return response.status, body
+
+        status, body = request("GET", "/__srfc_guard__/status")
+        self.assertEqual(status, 403)
+        self.assertNotIn(b"control-secret", body)
+        status, body = request("GET", "http://evil.test/login")
+        self.assertEqual(status, 403)
+        self.assertEqual(budget.requests, 0)
+        status, _ = request("GET", "http://juice.lab:3000/")
+        self.assertEqual(status, 502)
+        self.assertEqual(budget.requests, 1)
+        status, _ = request("GET", "http://juice.lab:3000/robots.txt")
+        self.assertEqual(status, 429)
+        self.assertGreaterEqual(budget.blocked, 1)
+
+
+class ReportTests(unittest.TestCase):
+    def test_lab_report_does_not_promote_scanner_alerts(self):
+        alert = sanitized_alert({
+            "pluginId": "40018", "confidence": "Confirmed", "risk": "High",
+            "url": "http://juice.lab:3000/rest/products/search?q=' OR 1=1--",
+            "attack": "' OR 1=1--", "evidence": "sqlite error",
+        }, {"40018": "SQL injection"})
+        self.assertEqual(alert["classification"], "unverified_scanner_alert")
+        self.assertNotIn("Confirmed", alert["confidence"])
+        self.assertNotIn("OR 1=1", json.dumps(alert))
+        other = sanitized_alert({
+            "pluginId": "10038", "alert": "Content Security Policy (CSP) Header Not Set",
+            "confidence": "Medium", "risk": "Medium", "method": "GET",
+            "url": "http://juice.lab:3000/#/score-board", "attack": "flag{secret}", "evidence": "password",
+        }, {}, allow_other=True)
+        self.assertEqual(other["name"], "Content Security Policy (CSP) Header Not Set")
+        self.assertNotIn("flag", json.dumps(other))
+        self.assertNotIn("password", json.dumps(other))
+        self.assertIsNone(sanitized_alert({
+            "pluginId": "6", "risk": "High", "confidence": "Low", "url": "http://evil.test/",
+        }, {"6": "Path traversal"}, allow_other=True))
+        report = {
+            "schema_version": 1, "finished_at": "2026-01-01T00:00:00+00:00",
+            "scope": {"seeds": ["juice.lab"], "active": True, "lab": True},
+            "summary": {"candidates": 0, "hosts_with_public_addresses": 0,
+                        "open_tcp_endpoints": 0, "tcp_endpoints_checked": 0},
+            "assets": [], "warnings": [], "limitations": ["Scanner alerts are unverified."],
+            "sources": [], "deferred_candidates": [], "web": {"sites": [], "javascript": False},
+            "dast": {"status": "completed", "alerts": [alert]},
+        }
+        html = render_html(report)
+        self.assertIn("Unverified scanner alert", html)
+        self.assertIn("Isolated local lab", html)
+        self.assertNotIn("OR 1=1", html)
