@@ -380,6 +380,22 @@ def render_pdf_html(report: dict) -> str:
             escape("Stable" if classification.get("stable") else "Differed"),
             escape(", ".join(reproduced) or "No reproduced configuration issue"),
         ])
+    auth_surface_pdf_rows = []
+    for item in verification.get("auth_surface_observations", []):
+        auth_surface_pdf_rows.append([
+            escape(item.get("kind", "")),
+            f'<span class="mono">{escape(item.get("url", ""))}</span>',
+            escape(
+                "Potential cross-account 2xx"
+                if item.get("kind") == "bola_object" and item.get("potential_cross_account_access")
+                else "Differed" if item.get("difference") else "No material difference"
+            ),
+            escape(
+                f'{item.get("owner_status", "")}/{item.get("other_account_status", "")}'
+                if item.get("kind") == "bola_object"
+                else f'{item.get("anonymous_status", "")}/{item.get("authenticated_status", "")}'
+            ),
+        ])
     limitations = report.get("limitations") or []
     warnings = report.get("warnings") or []
     sources_note = (
@@ -429,6 +445,7 @@ def render_pdf_html(report: dict) -> str:
             f'<span class="badge">{len(verification_rows)} paths</span></div>'
             '<div class="note">Two independent GET samples per explicit path. No redirects, forms, POST bodies, or credentials are retained.</div>'
             + _pdf_table(["URL", "Status", "Stability", "Reproduced observation"], verification_rows)
+            + _pdf_table(["Kind", "URL", "Observation", "Anon/auth or owner/other"], auth_surface_pdf_rows)
             + '</section>'
             if verification else ""
         )
@@ -861,6 +878,33 @@ def render_html(report: dict) -> str:
                 '</tr>'
             )
         auth = verification.get("authentication") or {}
+        auth_surface_rows = []
+        for observation in verification.get("auth_surface_observations", []):
+            if observation["kind"] == "bola_object":
+                result = (
+                    "Potential cross-account access; manually review"
+                    if observation.get("potential_cross_account_access") else
+                    "No cross-account 2xx response in this check"
+                )
+                details = (
+                    f'owner={escape(observation.get("owner_status"))}, '
+                    f'other={escape(observation.get("other_account_status"))}'
+                )
+            else:
+                result = (
+                    "Anonymous/authenticated responses differ"
+                    if observation.get("difference") else
+                    "Responses did not differ materially"
+                )
+                details = (
+                    f'anonymous={escape(observation.get("anonymous_status"))}, '
+                    f'authenticated={escape(observation.get("authenticated_status"))}'
+                )
+            auth_surface_rows.append(
+                f'<tr><td>{escape(observation["kind"])}</td>'
+                f'<td class="mono">{escape(observation["url"])}</td>'
+                f'<td>{escape(result)}</td><td>{details}</td></tr>'
+            )
         verification_html = (
             '<section id="verification" class="info-panel"><div class="panel-heading">'
             '<h2>Manual verification</h2><span class="subtle">GET-ONLY / REDACTED</span></div>'
@@ -872,8 +916,15 @@ def render_html(report: dict) -> str:
             '</tr></thead><tbody>'
             + ("".join(verification_rows) or '<tr><td colspan="4">No verification observations.</td></tr>')
             + '</tbody></table></div>'
-            f'<details><summary>Redacted sample evidence</summary><pre>{escape(json.dumps(verification, indent=2))}</pre></details>'
-            '</section>'
+            + (
+                '<h3>Authenticated surface comparison</h3><div class="table-wrap"><table><thead>'
+                '<tr><th>KIND</th><th>URL</th><th>OBSERVATION</th><th>STATUS EVIDENCE</th></tr></thead><tbody>'
+                + "".join(auth_surface_rows)
+                + '</tbody></table></div>'
+                if auth_surface_rows else ""
+            )
+            + f'<details><summary>Redacted sample evidence</summary><pre>{escape(json.dumps(verification, indent=2))}</pre></details>'
+            + '</section>'
         )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'

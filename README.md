@@ -242,6 +242,32 @@ ser legible por grupo u otros. No se crean cuentas, no se envia login/registro,
 y rutas de logout, borrado, pago, checkout y recuperacion quedan fuera. Usa solo
 cuentas descartables y entornos de prueba.
 
+El perfil puede incluir rutas observables sin ejecutar acciones:
+
+```json
+{
+  "verification": {
+    "authenticated_path": "/account",
+    "mfa_path": "/account/mfa",
+    "recovery_path": "/forgot-password"
+  }
+}
+```
+
+Para comparar objetos propios entre dos cuentas de prueba:
+
+```sh
+python3 -m srfc verify https://app.example/ --authorized \
+  --path /account --session-file qa-a.json --second-session-file qa-b.json \
+  --object-path /api/orders/1001 --object-path /api/orders/1002 \
+  -o verificacion-bola
+```
+
+Los objetos deben pertenecer al entorno de prueba y estar aprobados para ambas
+comparaciones. Solo se realizan GET; un `2xx` del segundo usuario se clasifica
+como posible acceso cruzado para revision manual, no como vulnerabilidad
+confirmada. No se prueban logout, compra, borrado ni cambio de contraseña.
+
 Para compartir un solo paquete tras una evaluacion, combina el inventario de
 superficie con un informe DAST y exporta HTML, JSON, CSV de IP y PDF:
 

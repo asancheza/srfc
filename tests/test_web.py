@@ -10,7 +10,7 @@ from http.server import ThreadingHTTPServer
 from srfc.cli import main
 from srfc.lab import (
     canonical_redirect_target, collect_alerts, external_target, load_auth_profile,
-    sanitized_alert, verify_cookie_attributes, verify_exact_path, verify_target,
+    sanitized_alert, verify_auth_surfaces, verify_cookie_attributes, verify_exact_path, verify_target,
 )
 from srfc.lab_guard import Budget, allowed_request, handler_for
 from srfc.report import render_html
@@ -254,6 +254,27 @@ class GuardTests(unittest.TestCase):
 
 
 class ExternalDastTests(unittest.TestCase):
+    @patch("srfc.lab.verify_get")
+    def test_two_accounts_compare_only_explicit_owned_objects(self, verify_get):
+        responses = [
+            {"status": 200, "body_sha256": "owner-a", "body": b"", "headers": [], "content_type": "application/json"},
+            {"status": 403, "body_sha256": "denied", "body": b"", "headers": [], "content_type": "application/json"},
+            {"status": 200, "body_sha256": "owner-b", "body": b"", "headers": [], "content_type": "application/json"},
+            {"status": 200, "body_sha256": "owner-b", "body": b"", "headers": [], "content_type": "application/json"},
+        ]
+        verify_get.side_effect = responses
+        first = {"headers": {"Cookie": "a"}, "verification": {}}
+        second = {"headers": {"Cookie": "b"}, "verification": {}}
+        observations = verify_auth_surfaces(
+            "https://app.example/", ["203.0.113.10"], first,
+            ["/api/order/1", "/api/order/2"], second,
+        )
+        self.assertEqual(len(observations), 2)
+        self.assertFalse(observations[0]["potential_cross_account_access"])
+        self.assertTrue(observations[1]["potential_cross_account_access"])
+        self.assertEqual(verify_get.call_count, 4)
+        self.assertNotIn("Cookie", json.dumps(observations))
+
     def test_verify_cookie_only_keeps_attributes_and_not_value(self):
         cookie = verify_cookie_attributes(
             "sessionid=secret-value; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"

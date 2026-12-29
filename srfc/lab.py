@@ -821,9 +821,16 @@ def load_auth_profile(path, target):
     name = data.get("name", "test account")
     if not isinstance(name, str) or len(name) > 80:
         raise ValueError("Authentication profile name is invalid")
+    verification = data.get("verification", {})
+    if verification and not isinstance(verification, dict):
+        raise ValueError("Authentication verification settings must be an object")
+    for key in ("authenticated_path", "mfa_path", "recovery_path"):
+        if verification.get(key):
+            verify_exact_path(target, verification[key])
     return {
         "name": name,
         "headers": cleaned,
+        "verification": verification,
         "validation": {
             "url": validation_url, "status": expected,
             "body_contains": body_contains if isinstance(body_contains, str) else "",
@@ -1018,6 +1025,80 @@ def verify_target(target, addresses, paths, auth=None):
             },
         })
     return observations
+
+
+def verify_auth_surfaces(target, addresses, auth, object_paths=None, second_auth=None):
+    observations = []
+    profile = auth["verification"] if isinstance(auth.get("verification"), dict) else {}
+
+    for label, path in (
+        ("authenticated", profile.get("authenticated_path")),
+        ("mfa", profile.get("mfa_path")),
+        ("recovery", profile.get("recovery_path")),
+    ):
+        if not path:
+            continue
+        url = verify_exact_path(target, path)
+        anonymous = verify_get(url, addresses)
+        authenticated = verify_get(url, addresses, auth["headers"])
+        observation = {
+            "kind": label, "url": safe_url(url),
+            "anonymous_status": anonymous["status"],
+            "authenticated_status": authenticated["status"],
+            "anonymous_content_type": anonymous["content_type"],
+            "authenticated_content_type": authenticated["content_type"],
+            "authenticated_redirect": 300 <= authenticated["status"] < 400,
+            "difference": (
+                anonymous["status"] != authenticated["status"]
+                or anonymous["body_sha256"] != authenticated["body_sha256"]
+            ),
+        }
+        if label == "authenticated":
+            observation["session_cookie_names"] = sorted({
+                item["name"] for item in (
+                    verify_cookie_attributes(value)
+                    for header_name, value in authenticated["headers"]
+                    if header_name.lower() == "set-cookie"
+                ) if item
+            })
+        if label in {"mfa", "recovery"}:
+            body = authenticated["body"][:64 * 1024].decode("utf-8", errors="replace")
+            observation["forms_observed"] = [
+                form for form in form_summary(body)
+                if form["action"] != "/template/login"
+            ]
+        anonymous.pop("body", None)
+        authenticated.pop("body", None)
+        observations.append(observation)
+
+    if object_paths:
+        if len(object_paths) != 2 or not second_auth:
+            raise ValueError("BOLA verification needs exactly two owned object paths and a second test account")
+        first_headers = auth["headers"]
+        second_headers = second_auth["headers"]
+        for path in object_paths:
+            url = verify_exact_path(target, path)
+            first = verify_get(url, addresses, first_headers)
+            second = verify_get(url, addresses, second_headers)
+            observations.append({
+                "kind": "bola_object",
+                "url": safe_url(url),
+                "owner_status": first["status"],
+                "other_account_status": second["status"],
+                "potential_cross_account_access": second["status"] in {200, 201, 206},
+                "same_body": first["body_sha256"] == second["body_sha256"],
+            })
+    return observations
+
+
+def form_summary(html):
+    parser = LoginPage()
+    parser.feed(html)
+    return [{
+        "action": form["action"],
+        "method": form["method"],
+        "input_types": form["input_types"],
+    } for form in parser.forms]
 
 
 def same_authorized_site(source, destination):
@@ -1315,6 +1396,14 @@ def verify_main(argv=None):
         "--session-file", type=Path,
         help="Private 0600 JSON profile for an existing non-production test account",
     )
+    parser.add_argument(
+        "--second-session-file", type=Path,
+        help="Second private test account used only for explicit owned-object BOLA comparison",
+    )
+    parser.add_argument(
+        "--object-path", action="append", default=[],
+        help="Owned object path for BOLA comparison; requires exactly two paths and a second account",
+    )
     parser.add_argument("-o", "--output", type=Path, default=Path("srfc-verify-report"))
     args = parser.parse_args(argv)
     if not args.authorized:
@@ -1326,8 +1415,19 @@ def verify_main(argv=None):
         addresses = target_addresses(target)
         paths = [verify_exact_path(target, item) for item in args.path]
         auth = load_auth_profile(args.session_file, target) if args.session_file else None
+        second_auth = load_auth_profile(
+            args.second_session_file, target
+        ) if args.second_session_file else None
+        if args.second_session_file and not auth:
+            raise ValueError("--second-session-file requires --session-file")
+        if args.object_path and (not auth or not second_auth):
+            raise ValueError("--object-path requires --session-file and --second-session-file")
+        if args.object_path and len(args.object_path) != 2:
+            raise ValueError("--object-path must be specified exactly twice")
         if auth:
             validate_auth_profile(auth, addresses)
+        if second_auth:
+            validate_auth_profile(second_auth, addresses)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -1356,16 +1456,25 @@ def verify_main(argv=None):
                 "headers": sorted(auth["headers"]) if auth else [],
                 "validated": bool(auth),
                 "credentials_in_report": False,
+                "second_account": bool(second_auth),
             },
         },
     }
     code = 0
     try:
         report["verification"]["observations"] = verify_target(target, addresses, args.path, auth)
+        if auth and (
+            auth.get("verification") or args.object_path
+        ):
+            report["verification"]["auth_surface_observations"] = verify_auth_surfaces(
+                target, addresses, auth, args.object_path, second_auth
+            )
         report["verification"]["status"] = "completed"
         if auth:
             validate_auth_profile(auth, addresses)
             report["verification"]["authentication"]["validated_after_scan"] = True
+        if second_auth:
+            validate_auth_profile(second_auth, addresses)
     except KeyboardInterrupt:
         report["warnings"].append("Verification interrupted")
         report["verification"]["status"] = "interrupted"
