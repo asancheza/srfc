@@ -114,7 +114,9 @@ def _pdf_list(items):
     return "".join(f"<li>{escape(item)}</li>" for item in items)
 
 
-def _pdf_table(headers, rows):
+def _pdf_table(headers, rows, empty_label=""):
+    if not rows and not empty_label:
+        return ""
     return (
         '<table><thead><tr>'
         + "".join(f"<th>{escape(header)}</th>" for header in headers)
@@ -124,7 +126,7 @@ def _pdf_table(headers, rows):
                 "<tr>" + "".join(f"<td>{value}</td>" for value in row) + "</tr>"
                 for row in rows
             )
-            or f'<tr><td colspan="{len(headers)}" class="empty">No observations.</td></tr>'
+            or f'<tr><td colspan="{len(headers)}" class="empty">{escape(empty_label)}</td></tr>'
         )
         + "</tbody></table>"
     )
@@ -260,6 +262,10 @@ def render_pdf_html(report: dict) -> str:
     port_rows = []
     version_rows = []
     for asset in report.get("assets", []):
+        if not asset.get("addresses"):
+            continue
+        if not asset.get("addresses"):
+            continue
         checks = asset.get("checks", [])
         open_checks = sorted(
             f'{item.get("port")}/{item.get("service", {}).get("protocol") or "tcp"}'
@@ -272,6 +278,20 @@ def render_pdf_html(report: dict) -> str:
             escape(", ".join(asset.get("sources", []))),
         ])
         for check in checks:
+            if check.get("state") != "open":
+                continue
+            if check.get("port") == 8000 and check.get("http"):
+                http_headers = {
+                    header["name"].lower(): header["value"]
+                    for header in (check["http"].get("headers") or [])
+                }
+                check = {
+                    **check,
+                    "service_note": (
+                        "HTTP Basic authentication; "
+                        + http_headers.get("www-authenticate", "realm not disclosed")
+                    ),
+                }
             service = check.get("service") or {}
             software = service.get("software") or []
             products = []
@@ -293,11 +313,17 @@ def render_pdf_html(report: dict) -> str:
             port_rows.append([
                 f'<span class="mono">{escape(check.get("address", ""))}</span>',
                 escape(check.get("port", "")),
-                escape(check.get("state", "")),
                 escape(service.get("protocol") or "tcp"),
-                escape(", ".join(products) or detected_service.get("name") or "No fingerprint"),
+                escape(
+                    ", ".join(products)
+                    or detected_service.get("name")
+                    or "No fingerprint"
+                ),
                 escape(detected_service.get("method") or service.get("probe_method") or "native"),
-                escape(detected_service.get("conf") or "unverified"),
+                escape(
+                    (detected_service.get("conf") or "unverified")
+                    + (f" — {check['service_note']}" if check.get("service_note") else "")
+                ),
             ])
             for analysis in check.get("vulnerability_analysis", []):
                 cves = ", ".join(
@@ -410,7 +436,18 @@ def render_pdf_html(report: dict) -> str:
             ),
         ])
     limitations = report.get("limitations") or []
-    warnings = report.get("warnings") or []
+    warnings = [
+        warning for warning in (report.get("warnings") or [])
+        if not warning.startswith("DNS failed for ")
+    ]
+    unresolved_count = sum(
+        1 for warning in (report.get("warnings") or [])
+        if warning.startswith("DNS failed for ")
+    )
+    if unresolved_count:
+        warnings.append(
+            f"{unresolved_count} wordlist DNS candidates did not resolve and were omitted from the asset tables."
+        )
     sources_note = (
         f"{len(report.get('sources', []))} discovery sources recorded. "
         f"Report is a point-in-time observation and not proof of absence."
@@ -436,7 +473,7 @@ def render_pdf_html(report: dict) -> str:
         f'<span class="badge">{len(asset_rows)} assets · {len(ip_rows)} addresses</span></div>'
         + _pdf_table(["Host", "Addresses", "Open services", "Sources"], asset_rows)
         + _pdf_table(
-            ["IP", "Port", "State", "Service", "Product / version", "Probe", "Confidence"],
+            ["IP", "Port", "Service", "Product / version", "Probe", "Confidence"],
             port_rows,
         )
         + _pdf_table(
@@ -462,7 +499,7 @@ def render_pdf_html(report: dict) -> str:
             f'<span class="badge">{len(verification_rows)} paths</span></div>'
             '<div class="note">Two independent GET samples per explicit path. No redirects, forms, POST bodies, or credentials are retained.</div>'
             + _pdf_table(["URL", "Status", "Stability", "Reproduced observation"], verification_rows)
-            + _pdf_table(["Kind", "URL", "Observation", "Anon/auth or owner/other"], auth_surface_pdf_rows)
+            +                         _pdf_table(["Kind", "URL", "Observation", "Anon/auth or owner/other"], auth_surface_pdf_rows)
             + '</section>'
             if verification else ""
         )
@@ -498,6 +535,8 @@ def render_html(report: dict) -> str:
     rows = []
     details = []
     for index, asset in enumerate(assets):
+        if not asset["addresses"]:
+            continue
         observed_ips = sorted(entry["address"] for entry in ip_inventory if asset["host"] in entry["hosts"])
         state = "public" if asset["addresses"] else "dns" if asset["dns_error"] else "excluded"
         label = {"public": "Resolves", "dns": "DNS lookup failed", "excluded": "No public IP"}[state]
@@ -530,7 +569,7 @@ def render_html(report: dict) -> str:
             f'<td>{escape(", ".join(service_names)) if asset["checks"] else "Not checked"}</td></tr>'
         )
         endpoint_rows = []
-        for check in asset["checks"]:
+        for check in open_checks:
             service = check.get("service", {})
             nmap = check.get("nmap")
             nmap_note = ""
