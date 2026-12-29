@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 from srfc.cli import main
-from srfc.lab import external_target, sanitized_alert
+from srfc.lab import canonical_redirect_target, external_target, sanitized_alert
 from srfc.lab_guard import Budget, allowed_request, handler_for
 from srfc.report import render_html
 from srfc.web import _read_public_url, discover_site, safe_url
@@ -142,6 +142,32 @@ class GuardTests(unittest.TestCase):
 
 
 class ExternalDastTests(unittest.TestCase):
+    def test_authorized_www_redirect_is_canonicalized(self):
+        pages = {
+            "https://plexicus.ai/": {"status": 301, "location": "https://www.plexicus.ai/"},
+            "https://www.plexicus.ai/": {"status": 200, "location": None},
+        }
+
+        def fetch(url, timeout):
+            self.assertEqual(timeout, 8)
+            return b"", pages[url]
+
+        target, redirects = canonical_redirect_target(
+            "https://plexicus.ai/", fetch=fetch, validate_target=lambda value: value
+        )
+        self.assertEqual(target, "https://www.plexicus.ai/")
+        self.assertEqual(redirects, ["https://www.plexicus.ai/"])
+
+    def test_redirect_to_unrelated_host_or_http_downgrade_is_rejected(self):
+        for location in ("https://evil.example/", "http://plexicus.ai/"):
+            def fetch(url, timeout):
+                return b"", {"status": 302, "location": location}
+
+            with self.assertRaises(ValueError):
+                canonical_redirect_target(
+                    "https://plexicus.ai/", fetch=fetch, validate_target=lambda value: value
+                )
+
     def test_target_must_resolve_only_to_public_addresses(self):
         public = {
             "addresses": ["203.0.113.10"], "excluded_addresses": [], "dns_error": None,
@@ -181,19 +207,21 @@ class ExternalDastTests(unittest.TestCase):
             "schema_version": 1, "finished_at": "2026-01-01T00:00:00+00:00",
             "scope": {
                 "seeds": ["app.example"], "active": True, "external_dast": True,
-                "dast_target": "https://app.example/",
+                "dast_target": "https://www.app.example/",
+                "requested_dast_target": "https://app.example/",
             },
             "summary": {"candidates": 0, "hosts_with_public_addresses": 0,
                         "open_tcp_endpoints": 0, "tcp_endpoints_checked": 0},
             "assets": [], "warnings": [], "limitations": [], "sources": [], "deferred_candidates": [],
             "web": {"sites": [], "javascript": True},
             "dast": {
-                "status": "partial", "target": "https://app.example/", "alerts": [],
+                "status": "partial", "target": "https://www.app.example/", "alerts": [],
             },
         }
         html = render_html(report)
         self.assertIn("Authorized DAST", html)
         self.assertIn("https://app.example/", html)
+        self.assertIn("https://www.app.example/", html)
         self.assertNotIn("Isolated local Juice Shop only", html)
 
 
@@ -207,6 +235,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(alert["classification"], "unverified_scanner_alert")
         self.assertNotIn("Confirmed", alert["confidence"])
         self.assertNotIn("OR 1=1", json.dumps(alert))
+        self.assertIn("parameterized", alert["remediation"])
+        self.assertFalse(alert["autoremediation"]["enabled"])
         other = sanitized_alert({
             "pluginId": "10038", "alert": "Content Security Policy (CSP) Header Not Set",
             "confidence": "Medium", "risk": "Medium", "method": "GET",
@@ -230,4 +260,5 @@ class ReportTests(unittest.TestCase):
         html = render_html(report)
         self.assertIn("Unverified scanner alert", html)
         self.assertIn("Isolated local lab", html)
+        self.assertIn("SUGGESTED REMEDIATION", html)
         self.assertNotIn("OR 1=1", html)

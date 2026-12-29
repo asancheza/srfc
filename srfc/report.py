@@ -263,7 +263,8 @@ def render_html(report: dict) -> str:
         alert_rows = "".join(
             f'<tr><td>{escape(item["name"])}</td><td>{escape(item["risk"])}</td>'
             f'<td>{escape(item["confidence"])}</td><td>Unverified scanner alert</td>'
-            f'<td class="mono">{escape(item["request"]["url"])}</td></tr>'
+            f'<td class="mono">{escape(item["request"]["url"])}</td>'
+            f'<td>{escape(item.get("remediation") or "Independently validate and remediate.")}</td></tr>'
             for item in dast.get("alerts", [])
         )
         coverage = dast.get("coverage") or {}
@@ -295,7 +296,9 @@ def render_html(report: dict) -> str:
             + (
                 f'<h3>OWASP ZAP / {escape(dast["status"])}</h3>'
                 + (
-                    f'<p class="panel-note">Authorized target: '
+                    f'<p class="panel-note">Authorized seed: '
+                    f'<span class="mono">{escape(scope.get("requested_dast_target", dast.get("target", "")))}</span>. '
+                    f'Effective target: '
                     f'<span class="mono">{escape(dast.get("target", ""))}</span>. '
                     'Findings below are scanner alerts, not independently confirmed vulnerabilities.</p>'
                     if scope.get("external_dast") else
@@ -303,9 +306,10 @@ def render_html(report: dict) -> str:
                     'not independently confirmed vulnerabilities.</p>'
                 )
                 + '<div class="table-wrap"><table><thead>'
-                '<tr><th>RULE</th><th>ENGINE RISK</th><th>ENGINE CONFIDENCE</th><th>CLASSIFICATION</th><th>URL</th>'
+                '<tr><th>RULE</th><th>ENGINE RISK</th><th>ENGINE CONFIDENCE</th><th>CLASSIFICATION</th>'
+                '<th>URL</th><th>SUGGESTED REMEDIATION</th>'
                 '</tr></thead><tbody>'
-                + (alert_rows or '<tr><td colspan="5">No selected-rule alert recorded; coverage may be incomplete.</td></tr>')
+                + (alert_rows or '<tr><td colspan="6">No selected-rule alert recorded; coverage may be incomplete.</td></tr>')
                 + '</tbody></table></div>'
                 + coverage_note
                 if dast else ""

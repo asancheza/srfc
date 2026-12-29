@@ -60,6 +60,132 @@ SPEC_URLS = (
     LAB_URL + "/swagger.yaml",
 )
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()/_,'\"::-]{0,90}")
+REMEDIATIONS = {
+    "6": (
+        "Path traversal",
+        "Resolve paths against a fixed base directory and reject traversal outside it; allowlist expected filenames.",
+    ),
+    "10020": (
+        "Missing anti-clickjacking protection",
+        "Set X-Frame-Options or CSP frame-ancestors to the smallest required allowlist.",
+    ),
+    "10021": (
+        "Missing MIME sniffing protection",
+        "Return X-Content-Type-Options: nosniff and an accurate Content-Type.",
+    ),
+    "10035": (
+        "Missing transport security policy",
+        "Serve HSTS over HTTPS with a suitable max-age; add includeSubDomains and preload only after validation.",
+    ),
+    "10036": (
+        "Sensitive server information",
+        "Remove unnecessary server and framework headers, but keep patch and version management as the primary control.",
+    ),
+    "10038": (
+        "Missing content security policy",
+        "Deploy a restrictive CSP; start in report-only mode, then use nonces/hashes and explicit script/style allowlists.",
+    ),
+    "10045": (
+        "Source disclosure",
+        "Block source maps, backups and source-control artifacts at the web tier and rotate any exposed credentials.",
+    ),
+    "10098": (
+        "Cross-origin access policy",
+        "Validate CORS against an exact origin allowlist, do not reflect arbitrary Origin values, and send Vary: Origin.",
+    ),
+    "20019": (
+        "Unvalidated redirect",
+        "Accept only fixed or allowlisted relative redirect destinations; reject protocol-relative and external targets.",
+    ),
+    "40003": (
+        "CRLF injection",
+        "Reject CR/LF in all header values and use framework APIs that encode header input safely.",
+    ),
+    "40009": (
+        "Server-side include injection",
+        "Do not pass request input to SSI/template directives; remove SSI execution where it is not required.",
+    ),
+    "40012": (
+        "Reflected cross-site scripting",
+        "Apply context-specific output encoding and avoid inserting request data into HTML, attribute or script contexts.",
+    ),
+    "40013": (
+        "Session fixation",
+        "Rotate the session identifier after login, privilege changes and authentication recovery.",
+    ),
+    "40014": (
+        "Persistent cross-site scripting",
+        "Sanitize stored HTML with an allowlist and use context-specific output encoding on every rendering path.",
+    ),
+    "40016": (
+        "Persistent cross-site scripting",
+        "Sanitize stored HTML with an allowlist and use context-specific output encoding on every rendering path.",
+    ),
+    "40017": (
+        "Persistent cross-site scripting",
+        "Sanitize stored HTML with an allowlist and use context-specific output encoding on every rendering path.",
+    ),
+    "40018": (
+        "SQL injection",
+        "Replace string-built queries with parameterized statements and reject unexpected input shapes.",
+    ),
+    "40019": (
+        "SQL injection",
+        "Replace string-built queries with parameterized statements and use a least-privilege database account.",
+    ),
+    "40020": (
+        "SQL injection",
+        "Replace string-built queries with parameterized statements and avoid exposing database error differences.",
+    ),
+    "40021": (
+        "SQL injection",
+        "Replace string-built queries with parameterized statements and avoid database-specific string concatenation.",
+    ),
+    "40022": (
+        "SQL injection",
+        "Replace string-built queries with parameterized statements and validate typed query parameters.",
+    ),
+    "40024": (
+        "SQL injection",
+        "Replace string-built queries with parameterized statements and avoid dynamic SQL fragments.",
+    ),
+    "40026": (
+        "DOM cross-site scripting",
+        "Use safe DOM APIs, avoid innerHTML/document.write for untrusted values, and validate URLs before navigation.",
+    ),
+    "40027": (
+        "SQL injection",
+        "Replace string-built queries with parameterized statements and use a least-privilege database account.",
+    ),
+    "40032": (
+        "Server configuration disclosure",
+        "Deny access to dotfiles and server configuration files at both proxy and application layers.",
+    ),
+    "40042": (
+        "Actuator information exposure",
+        "Restrict management endpoints to an authenticated administrative network and disable unnecessary endpoints.",
+    ),
+    "90021": (
+        "XPath injection",
+        "Use safe XPath variable binding or avoid XPath construction from request input.",
+    ),
+    "90022": (
+        "Application error disclosure",
+        "Return generic client errors and keep stack traces, paths and framework details only in protected logs.",
+    ),
+    "90023": (
+        "XML external entity processing",
+        "Disable DTD and external entity resolution; use a hardened XML parser or migrate to a safer format.",
+    ),
+    "90024": (
+        "Padding oracle",
+        "Use authenticated encryption, uniform error responses and avoid exposing decrypt/validation distinctions.",
+    ),
+    "90028": (
+        "Insecure HTTP method",
+        "Allow only required methods at the route and proxy layers; return 405 for other methods.",
+    ),
+}
 
 
 EXEC_HTTP = r"""
@@ -263,12 +389,27 @@ def sanitized_alert(
         return None
     if allowed_origin and origin(url) != allowed_origin:
         return None
+    remediation = REMEDIATIONS.get(identifier)
+    description = remediation[0] if remediation else "Review and independently validate this scanner observation."
+    suggestion = remediation[1] if remediation else (
+        "Reproduce the issue manually, map it to the affected component, and apply the minimum safe code or configuration fix."
+    )
+    cwe = str(alert.get("cweid") or "").strip()
+    wasc = str(alert.get("wascid") or "").strip()
     return {
         "rule_id": identifier, "name": name, "classification": "unverified_scanner_alert",
         "risk": risk if risk in {"Informational", "Low", "Medium", "High"} else "Unknown",
         "confidence": confidence,
         "request": {"method": method, "url": url},
         "response": response,
+        "category": description,
+        "cwe_id": int(cwe) if re.fullmatch(r"\d{1,5}", cwe) else None,
+        "wasc_id": int(wasc) if re.fullmatch(r"\d{1,3}", wasc) else None,
+        "remediation": suggestion,
+        "autoremediation": {
+            "enabled": False,
+            "reason": "No application source, deployment access, or stack-specific change was authorized.",
+        },
         "evidence_note": "Query values, headers, cookies, credentials, payloads and bodies intentionally omitted.",
     }
 
@@ -589,6 +730,54 @@ def external_target(value):
     return target
 
 
+def same_authorized_site(source, destination):
+    source_parts = urllib.parse.urlsplit(source)
+    destination_parts = urllib.parse.urlsplit(destination)
+    source_host = source_parts.hostname
+    destination_host = destination_parts.hostname
+    hosts_match = (
+        source_host == destination_host
+        or source_host == f"www.{destination_host}"
+        or destination_host == f"www.{source_host}"
+    )
+    source_port = source_parts.port or (443 if source_parts.scheme == "https" else 80)
+    destination_port = destination_parts.port or (443 if destination_parts.scheme == "https" else 80)
+    secure_upgrade = (
+        source_parts.scheme == "http"
+        and destination_parts.scheme == "https"
+        and source_port == 80
+        and destination_port == 443
+    )
+    return (
+        hosts_match
+        and not (source_parts.scheme == "https" and destination_parts.scheme == "http")
+        and (source_port == destination_port or secure_upgrade)
+    )
+
+
+def canonical_redirect_target(target, fetch=_read_public_url, validate_target=external_target):
+    current = target
+    redirects = []
+    for _ in range(5):
+        _, metadata = fetch(current, 8)
+        status = int(metadata["status"])
+        location = metadata.get("location")
+        if status not in {301, 302, 303, 307, 308} or not location:
+            return current, redirects
+        try:
+            destination = normalize_url(urllib.parse.urljoin(current, location))
+        except ValueError as exc:
+            raise ValueError("DAST redirect target is invalid") from exc
+        if not same_authorized_site(current, destination):
+            raise ValueError("DAST redirect leaves the authorized host or www alias")
+        if destination in redirects or destination == current:
+            raise ValueError("DAST redirect loop detected")
+        destination = validate_target(destination)
+        redirects.append(destination)
+        current = destination
+    raise ValueError("DAST redirect chain exceeded 5 hops")
+
+
 def target_addresses(target):
     asset = resolve_host(urllib.parse.urlsplit(target).hostname, ["dast_preflight"])
     if asset["dns_error"]:
@@ -746,6 +935,8 @@ def zap_main(argv=None):
         parser.error("--seconds must be between 60 and 900")
     try:
         target = external_target(args.url)
+        requested_target = target
+        target, redirect_chain = canonical_redirect_target(target)
         addresses = target_addresses(target)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -755,12 +946,14 @@ def zap_main(argv=None):
         "schema_version": 1, "started_at": timestamp, "finished_at": timestamp,
         "scope": {
             "seeds": [host], "active": True, "dast_target": safe_url(target), "external_dast": True,
+            "requested_dast_target": safe_url(requested_target),
+            "redirect_chain": [safe_url(url) for url in redirect_chain],
         },
         "summary": {"candidates": 0, "hosts_with_public_addresses": 0, "open_tcp_endpoints": 0,
                     "tcp_endpoints_checked": 0, "deferred_hosts": 0},
         "assets": [], "ip_inventory": [], "dns_records": [], "deferred_candidates": [], "sources": [],
         "warnings": [], "limitations": [
-            "DAST is restricted to the exact authorized origin, but subpaths on that origin are in scope.",
+            "DAST is restricted to the exact effective origin, including a same-host HTTPS or www alias redirect.",
             "The public target must resolve only to globally routable addresses.",
             "Command execution, out-of-band callbacks, exploit confirmation and credential submission are not enabled.",
             "Authenticated workflows, anti-automation controls and client-only business logic may not be covered.",

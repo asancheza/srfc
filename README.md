@@ -176,9 +176,13 @@ python3 -m srfc zap https://app.example/ --authorized \
 `srfc zap` acepta cualquier dominio HTTP(S) con direccion publica. Rechaza
 origenes que mezclen direcciones publicas y privadas, no admite credenciales
 embebidas en la URL y fija el contexto al esquema, host y puerto exactos. No se
-amplia a subdominios ni se siguen destinos externos. La opcion `--authorized`
+amplia a subdominios ni se siguen destinos externos. Antes del escaneo, sigue
+como maximo cinco redirecciones del mismo host o entre el apex y `www`, incluido
+HTTP a HTTPS; rechaza la bajada de HTTPS a HTTP. La opcion `--authorized`
 es obligatoria. La URL y sus subrutas son el alcance declarado; necesitas permiso
-para ambas. Se aplican los mismos limites y reglas in-band del perfil `broad`.
+para ambas. Cada alerta conserva categoria, CWE/WASC cuando existen y una
+remediacion sugerida. No se aplican cambios automaticamente. Se usan los mismos
+limites y reglas in-band del perfil `broad`.
 
 ## Que obtiene y que no
 
