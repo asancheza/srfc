@@ -7,6 +7,7 @@ from . import __version__
 from .company import company_context
 from .core import inventory, is_ip, normalize_host
 from .enrich import build_ip_inventory, enrich_report
+from .nmap import enrich_services, find_nmap
 from .report import save_reports
 
 
@@ -38,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("targets", nargs="+", help="Owned/authorized domains or public IPs, not URLs/CIDRs")
     parser.add_argument("--active", action="store_true", help="Enable TCP and HTTP/TLS checks")
     parser.add_argument("--authorized", action="store_true", help="Confirm permission for active checks")
+    parser.add_argument("--nmap", action="store_true", help="Use optional Nmap version-light identification on authorized TCP endpoints found open")
+    parser.add_argument("--nmap-timeout", type=float, default=60, help="Nmap host timeout per batch, 1-600 seconds (default: 60; process grace: 5)")
     parser.add_argument("--include-discovered", action="store_true", help="Explicitly authorize active checks of discovered subdomains too")
     parser.add_argument("--ports", type=parse_ports, default=parse_ports("80,443"), help="TCP ports/ranges (default: 80,443)")
     parser.add_argument("--tls-ports", type=parse_ports, default=parse_ports("443,8443"), help="Ports to inspect as HTTPS (default: 443,8443)")
@@ -60,10 +63,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--active requires --authorized: scan only assets you own or may assess")
     if args.include_discovered and not args.active:
         parser.error("--include-discovered requires --active")
+    if args.nmap and not args.active:
+        parser.error("--nmap requires --active --authorized")
     if not 1 <= args.workers <= 32:
         parser.error("--workers must be between 1 and 32")
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120:
         parser.error("--timeout must be greater than 0 and at most 120")
+    if not math.isfinite(args.nmap_timeout) or not 1 <= args.nmap_timeout <= 600:
+        parser.error("--nmap-timeout must be between 1 and 600 seconds")
     try:
         seeds = list(dict.fromkeys(normalize_host(target) for target in args.targets))
         if not len(seeds) <= args.max_hosts <= 10000:
@@ -82,6 +89,7 @@ def main(argv: list[str] | None = None) -> int:
                 for seed in seeds:
                     if not is_ip(seed):
                         normalize_host(f"{label}.{seed}")
+        nmap_executable = find_nmap() if args.nmap else None
     except (ValueError, OSError, UnicodeError) as exc:
         parser.error(str(exc))
     print(
@@ -100,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
             labels=labels,
             progress=progress,
         )
+        if nmap_executable:
+            enrich_services(report, nmap_executable, args.nmap_timeout, progress)
         report["scope"]["public_enrichment"] = False
         report["dns_records"] = []
         report["ip_inventory"] = build_ip_inventory(report)

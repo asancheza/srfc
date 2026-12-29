@@ -26,11 +26,13 @@
   const flags = {
     discovery: "",
     active: " --active --authorized --ports 22,80,443,8080,8443",
+    nmap: " --active --authorized --nmap --ports 22,80,443,8080,8443",
     company: " --company",
   };
   const notes = {
     discovery: "Queries public certificate, DNS, routing, and registration services. No target service connections.",
     active: "Run only with permission. Checks the explicit seed's current public IPs, not discovered subdomains, historical addresses, or entire network ranges.",
+    nmap: "Requires Nmap installed locally. Adds version-light service probes only to authorized TCP endpoints found open. Fingerprints are not verified vulnerabilities.",
     company: "Adds domain registration and DMARC, MTA-STS, and TLS reporting DNS. Public website GET requests remain disabled.",
   };
   let selected = "discovery";

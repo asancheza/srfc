@@ -32,6 +32,13 @@ def demo_report():
                     "source": "synthetic fixture", "confidence": "unverified_remote_claim",
                 }]},
             })
+            if host == "api.acme.example":
+                checks[0]["nmap"] = {
+                    "status": "synthetic", "state": "open", "source": "synthetic_fixture",
+                    "service": {"name": "http", "tunnel": "ssl", "method": "probed",
+                                "product": "example-server", "version": "1.0"},
+                    "cpe": ["cpe:/a:example:example-server:1.0"],
+                }
         assets.append({
             "host": host, "sources": sources, "addresses": addresses,
             "excluded_addresses": [], "dns_error": None if addresses else "Synthetic example: no DNS answer",

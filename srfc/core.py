@@ -424,7 +424,7 @@ def inventory(
             "Certificate names and DNS do not prove ownership; CDN/shared IP ranges are never expanded.",
             "Only explicit seed hosts are actively checked unless --include-discovered is supplied.",
             "Only configured TCP ports are checked; UDP and origin-IP discovery are not implemented.",
-            "HTTP uses HEAD / without redirects, authentication, cookies, or response bodies.",
+            "Built-in HTTP checks use HEAD / without redirects, authentication, cookies, or response bodies.",
             "TLS certificates are collected only when normal trust and hostname verification succeeds.",
             "HTTP headers and unsolicited banners are unverified claims, not confirmed OS/software versions.",
             "No-response ports are not classified as closed; DNS timing is controlled by the OS resolver.",

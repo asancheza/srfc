@@ -74,6 +74,11 @@ def render_html(report: dict) -> str:
         })
         search_text = " ".join(
             [asset["host"], *observed_ips, *asset["sources"], *service_names]
+            + [
+                f'{item["product"]} {item["version"] or ""}'
+                for check in open_checks
+                for item in check.get("service", {}).get("software", [])
+            ]
         ).lower()
         ip_text = "<br>".join(escape(ip) for ip in observed_ips) or '<span class="muted">Not resolved</span>'
         rows.append(
@@ -90,6 +95,17 @@ def render_html(report: dict) -> str:
         endpoint_rows = []
         for check in asset["checks"]:
             service = check.get("service", {})
+            nmap = check.get("nmap")
+            nmap_note = ""
+            if nmap:
+                detected = nmap.get("service", {})
+                description = " / ".join(str(value) for value in [
+                    nmap["status"], nmap.get("state"), detected.get("name"),
+                    detected.get("extrainfo"), nmap.get("error"),
+                ] if value)
+                nmap_note = f'<p class="detail-note">Nmap: {escape(description)}</p>'
+                if nmap.get("cpe"):
+                    nmap_note += f'<p class="detail-note">Unverified CPE: {escape(", ".join(nmap["cpe"]))}</p>'
             software = ", ".join(
                 item["product"] + (f" {item['version']}" if item["version"] else "")
                 for item in service.get("software", [])
@@ -100,6 +116,7 @@ def render_html(report: dict) -> str:
                 f'{"public" if check["state"] == "open" else "excluded"}">{escape(check["state"])}</span></div>'
                 f'<p>{escape(service.get("protocol") or "Not identified")}'
                 f'{" / " + escape(software) if software else ""}</p>'
+                + nmap_note +
                 '<details><summary>Raw evidence</summary>'
                 f'<pre>{escape(json.dumps(check, indent=2, ensure_ascii=False))}</pre></details></div>'
             )
@@ -132,7 +149,7 @@ def render_html(report: dict) -> str:
             + '<h4>Service evidence</h4>'
             + ("".join(endpoint_rows) or '<div class="empty-detail">No active checks performed.<br>'
                'Ports, services and OS are unknown.</div>')
-            + '<p class="detail-note">Software versions, when present, are unverified remote claims. '
+            + '<p class="detail-note">Software versions are unverified remote claims or service fingerprints. '
             'No vulnerability or ownership is implied.</p></article>'
         )
     warning_items = "".join(f"<li>{escape(item)}</li>" for item in report["warnings"])

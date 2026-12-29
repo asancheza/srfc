@@ -4,7 +4,8 @@ Inventario de superficie externa en una CLI local, sin dependencias de runtime.
 Requiere Python 3.11 o posterior. Genera `report.html`, `report.json` e
 `ip-inventory.csv`.
 
-Web y documentacion: GitHub Pages, generadas desde `docs/`.
+Web y documentacion: [GitHub Pages](https://alejandrosanchezacosta.com/srfc/),
+generadas desde `docs/`.
 La demo publica es enteramente sintetica; no publica informes de objetivos.
 Para construirla sin acceso a red: `python3 scripts/build_site.py`.
 El sitio estatico no ejecuta escaneos ni envia el dominio del generador de
@@ -45,6 +46,41 @@ No uses literalmente los dominios de ejemplo: sustituyelos por los autorizados.
 Acepta varios dominios/IP publicas separados por espacios. No acepta URL ni CIDR.
 La autorizacion es una confirmacion del operador, no una prueba de propiedad.
 Los subdominios delegados a terceros tambien necesitan permiso antes de incluirlos.
+
+## Identificacion con Nmap
+
+Nmap es opcional; se instala por separado (`brew install nmap` en macOS o
+`sudo apt install nmap` en Debian/Ubuntu). No se requiere root para este modo.
+
+```sh
+python3 -m srfc tu-dominio.com --active --authorized --nmap \
+  --ports 22,80,443,8080,8443 --nmap-timeout 60 -o informe
+```
+
+Primero realiza las comprobaciones TCP/HTTP/TLS nativas. Despues ejecuta Nmap
+solo sobre los endpoints que encontro abiertos, deduplicados por IP/puerto.
+Conserva las cabeceras, certificados y banners nativos; agrega servicio,
+producto, version, CPE y fingerprint cuando Nmap los proporciona, junto con
+metodo, confianza declarada por Nmap, comando, version del motor y tiempos.
+Una conjetura de la tabla de puertos no se promueve a software identificado.
+
+Usa TCP connect (`-sT`), `-sV --version-light`, IP numericas y `-Pn -n`.
+No incluye UDP, deteccion agresiva `-A` ni selecciona scripts de vulnerabilidades.
+`-sV` puede ejecutar scripts NSE de categoria `version` propios de Nmap.
+Las sondas pueden enviar peticiones de protocolo, no solo leer banners;
+no garantizan ausencia de efectos en servicios fragiles. Se conservan las
+exclusiones de Nmap, incluido TCP 9100, y no se usa `--allports`.
+
+Cada lote tiene hasta 64 puertos de una IP, con `--nmap-timeout` de 1 a 600
+segundos y terminacion del proceso cinco segundos despues. Los fallos o
+resultados incompletos generan advertencias y salida parcial, sin borrar
+las observaciones TCP anteriores. No se conectan automaticamente nuevas IP
+del enriquecimiento publico, historicas, MX/NS ni rangos.
+
+Nmap ve la IP y puede identificar el virtual host por defecto o un proxy,
+no la aplicacion del dominio. Su clasificacion SSL no valida la confianza
+del certificado; esa comprobacion se conserva por separado en el motor nativo.
+Versiones, CPE y pistas de SO son inferencias no verificadas, no hallazgos CVE.
 
 Opcionalmente, `--wordlist etiquetas.txt` prueba nombres mediante DNS: una etiqueta
 por linea (`www`, `api`, `staging`, etc.; admite comentarios con `#`). No incluye
@@ -146,7 +182,8 @@ invalidos, `1` por error de escritura/operacion, `130` por interrupcion.
 
 ## Desarrollo
 
-Las pruebas son offline; no escanean objetivos reales:
+Las pruebas son offline; no escanean objetivos reales. Si Nmap esta instalado,
+su prueba de integracion identifica un servidor HTTP efimero en loopback:
 
 ```sh
 python3 -m unittest discover -s tests -v
