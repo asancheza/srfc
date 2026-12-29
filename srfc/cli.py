@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import sys
 import urllib.parse
@@ -9,7 +10,7 @@ from .company import company_context
 from .core import inventory, is_ip, normalize_host
 from .enrich import build_ip_inventory, enrich_report
 from .nmap import enrich_services, find_nmap
-from .report import save_reports
+from .report import export_reports, merge_reports, save_reports
 from .web import enrich_web, normalize_url
 
 
@@ -70,6 +71,30 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "zap":
         from .lab import zap_main
         return zap_main(argv[1:])
+    if argv and argv[0] == "export":
+        parser = argparse.ArgumentParser(
+            prog="srfc export",
+            description="Merge surface and DAST JSON into a shareable HTML, JSON, CSV and PDF report.",
+        )
+        parser.add_argument("report", type=Path, help="Base srfc report.json")
+        parser.add_argument("--dast", type=Path, help="Optional DAST report.json to merge")
+        parser.add_argument("-o", "--output", type=Path, default=Path("srfc-export"))
+        parser.add_argument("--no-pdf", action="store_true", help="Skip Chrome/Chromium PDF export")
+        args = parser.parse_args(argv[1:])
+        try:
+            base = json.loads(args.report.read_text(encoding="utf-8"))
+            if args.dast:
+                additions = json.loads(args.dast.read_text(encoding="utf-8"))
+                base = merge_reports(base, additions)
+            export_reports(base, args.output, include_pdf=not args.no_pdf)
+        except (OSError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
+            parser.error(str(exc))
+        print(f"HTML: {args.output / 'report.html'}")
+        print(f"JSON: {args.output / 'report.json'}")
+        print(f"IP inventory CSV: {args.output / 'ip-inventory.csv'}")
+        if not args.no_pdf:
+            print(f"PDF: {args.output / 'report.pdf'}")
+        return 0
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.active and not args.authorized:

@@ -197,6 +197,18 @@ POST siguen clasificados como observaciones hasta disponer de una sesion y
 payloads autorizados; nunca se generan credenciales ni operaciones destructivas.
 `--web-max-pages` (10-200) y `--web-seconds` (10-300) ajustan el presupuesto.
 
+Para compartir un solo paquete tras una evaluacion, combina el inventario de
+superficie con un informe DAST y exporta HTML, JSON, CSV de IP y PDF:
+
+```sh
+python3 -m srfc export superficie/report.json --dast dast/report.json \
+  -o informe-compartible
+```
+
+La exportacion exige que ambos informes sean del mismo sitio. El PDF usa Chrome
+o Chromium local, mantiene todas las secciones visibles y no se publica ni se
+sube automaticamente. Usa `--no-pdf` si solo necesitas los formatos portables.
+
 ## Que obtiene y que no
 
 - Nombres concretos en certificados publicos y direcciones DNS actuales.

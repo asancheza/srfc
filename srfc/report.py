@@ -5,6 +5,9 @@ import html
 import io
 import json
 import os
+import copy
+import shutil
+import subprocess
 import tempfile
 from datetime import datetime
 from importlib.resources import files
@@ -38,6 +41,73 @@ def render_ip_csv(report: dict) -> str:
             for value in row
         ])
     return output.getvalue()
+
+
+def _public_host(value):
+    host = str(value or "").strip().lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def merge_reports(base: dict, additions: dict) -> dict:
+    merged = copy.deepcopy(base)
+    base_hosts = {_public_host(host) for host in merged.get("scope", {}).get("seeds", [])}
+    addition_hosts = {_public_host(host) for host in additions.get("scope", {}).get("seeds", [])}
+    if base_hosts and addition_hosts and not base_hosts.intersection(addition_hosts):
+        raise ValueError("Reports target different authorized sites")
+    for key in ("dast", "web"):
+        if additions.get(key):
+            merged[key] = copy.deepcopy(additions[key])
+    if additions.get("scope", {}).get("external_dast"):
+        merged["scope"]["external_dast"] = True
+        for key in ("dast_target", "requested_dast_target", "redirect_chain"):
+            if key in additions["scope"]:
+                merged["scope"][key] = copy.deepcopy(additions["scope"][key])
+    for key in ("sources", "warnings", "limitations"):
+        existing = merged.get(key) or []
+        seen = set(json.dumps(item, sort_keys=True, ensure_ascii=False) for item in existing)
+        merged[key] = list(existing)
+        for item in additions.get(key, []) or []:
+            identity = json.dumps(item, sort_keys=True, ensure_ascii=False)
+            if identity not in seen:
+                seen.add(identity)
+                merged[key].append(copy.deepcopy(item))
+    merged["finished_at"] = max(
+        merged.get("finished_at", ""),
+        additions.get("finished_at", ""),
+    )
+    return merged
+
+
+def export_pdf(html_path: Path, output_path: Path) -> None:
+    candidates = [
+        os.environ.get("CHROME_BIN"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        shutil.which("google-chrome"),
+    ]
+    executable = next((Path(item) for item in candidates if item and Path(item).is_file()), None)
+    if not executable:
+        raise RuntimeError("Chrome or Chromium is required for PDF export")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="srfc-pdf-") as profile:
+        try:
+            subprocess.run(
+                [
+                    str(executable), "--headless", "--disable-gpu",
+                    f"--user-data-dir={profile}",
+                    f"--print-to-pdf={output_path.resolve()}",
+                    "--no-pdf-header-footer",
+                    html_path.resolve().as_uri(),
+                ],
+                check=True, capture_output=True, text=True, timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("PDF export exceeded 120 seconds") from exc
+        except subprocess.SubprocessError as exc:
+            raise RuntimeError("Chrome failed to export the report PDF") from exc
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RuntimeError("PDF export did not produce an output file")
 
 
 def render_html(report: dict) -> str:
@@ -562,3 +632,9 @@ def save_reports(report: dict, directory: Path) -> None:
     atomic_write(directory / "report.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     atomic_write(directory / "report.html", render_html(report))
     atomic_write(directory / "ip-inventory.csv", render_ip_csv(report))
+
+
+def export_reports(report: dict, directory: Path, include_pdf: bool = True) -> None:
+    save_reports(report, directory)
+    if include_pdf:
+        export_pdf(directory / "report.html", directory / "report.pdf")

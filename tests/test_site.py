@@ -8,10 +8,39 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from scripts.build_site import demo_report
-from srfc.report import save_reports
+from srfc.report import merge_reports, save_reports
 
 
 class SiteTests(unittest.TestCase):
+    def test_merge_reports_preserves_surface_and_adds_dast(self):
+        base = demo_report()
+        base["scope"]["seeds"] = ["example.com"]
+        base["scope"]["external_dast"] = False
+        additions = {
+            "finished_at": "2099-01-01T00:00:00+00:00",
+            "scope": {
+                "seeds": ["www.example.com"], "external_dast": True,
+                "dast_target": "https://www.example.com/",
+            },
+            "dast": {"status": "completed", "alerts": [{"rule_id": "10038"}]},
+            "web": {"sites": [], "requests": 0, "javascript": True},
+            "sources": [{"type": "dast", "status": "completed"}],
+            "warnings": [], "limitations": ["DAST alerts are unverified."],
+        }
+        merged = merge_reports(base, additions)
+        self.assertEqual(merged["assets"], base["assets"])
+        self.assertEqual(merged["ip_inventory"], base["ip_inventory"])
+        self.assertEqual(merged["dast"]["status"], "completed")
+        self.assertTrue(merged["scope"]["external_dast"])
+        self.assertEqual(merged["finished_at"], "2099-01-01T00:00:00+00:00")
+
+    def test_merge_reports_rejects_an_unrelated_dast_target(self):
+        base = demo_report()
+        with self.assertRaises(ValueError):
+            merge_reports(base, {
+                "scope": {"seeds": ["evil.example"], "external_dast": True},
+            })
+
     def test_local_navigation_and_iframes_do_not_depend_on_directory_index_resolution(self):
         class Links(HTMLParser):
             def __init__(self):
