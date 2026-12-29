@@ -21,6 +21,8 @@ SENSITIVE_ROUTE = re.compile(
 )
 SENSITIVE_QUERY = re.compile(r"(?:token|secret|password|session|code|state|action|command|delete)", re.I)
 AUTH_ROUTE = re.compile(r"(?:login|signin|sign-in|oauth|saml|authorize|sso)", re.I)
+MARKDOWN_LINK = re.compile(r"\[[^\]\r\n]{1,200}\]\(([^)\s]{1,2048})\)")
+PLAIN_URL = re.compile(r"https?://[^\s<>{}\[\]\"')]{1,2048}", re.I)
 
 
 def normalize_url(value: str) -> str:
@@ -105,6 +107,24 @@ def read_public_url(url: str, timeout: float) -> tuple[bytes, dict]:
         return base64.b64decode(result["body"], validate=True), result["metadata"]
 
 
+def same_web_site(left, right):
+    left_host = left[1]
+    right_host = right[1]
+    same_family = (
+        left_host == right_host
+        or left_host == f"www.{right_host}"
+        or right_host == f"www.{left_host}"
+    )
+    left_port = left[2]
+    right_port = right[2]
+    secure_upgrade = left[0] == "http" and right[0] == "https" and left_port == 80 and right_port == 443
+    return (
+        same_family
+        and not (left[0] == "https" and right[0] == "http")
+        and (left_port == right_port or secure_upgrade)
+    )
+
+
 class LoginPage(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -135,19 +155,22 @@ class LoginPage(HTMLParser):
 
 def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, seconds=30) -> dict:
     seed = normalize_url(seed)
-    allowed = origin(seed)
+    allowed = {origin(seed)}
     base = urllib.parse.urlunsplit((*urllib.parse.urlsplit(seed)[:2], "/", "", ""))
     queue = deque([(seed, 0), (urllib.parse.urljoin(base, "robots.txt"), 0),
-                   (urllib.parse.urljoin(base, "sitemap.xml"), 0)])
+                   (urllib.parse.urljoin(base, "sitemap.xml"), 0),
+                   (urllib.parse.urljoin(base, "llms.txt"), 0),
+                   (urllib.parse.urljoin(base, "llms-full.txt"), 0)])
     result = {"seed": safe_url(seed), "pages": [], "logins": [], "external_auth": [],
-              "errors": [], "requests": 0, "limited": False}
+              "referenced_urls": [], "errors": [], "requests": 0, "limited": False}
     visited = set()
     deadline = time.monotonic() + seconds
 
     def enqueue(raw, current, level):
         try:
             url = normalize_url(urllib.parse.urljoin(current, raw))
-            if origin(url) != allowed:
+            linked_origin = origin(url)
+            if linked_origin not in allowed:
                 if AUTH_ROUTE.search(url):
                     candidate = {"url": safe_url(url), "source": safe_url(current),
                                  "status": "external_reference_not_visited"}
@@ -182,7 +205,19 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
             page = {"url": safe_url(url), **{key: metadata[key] for key in ["status", "content_type", "bytes"]}}
             result["pages"].append(page)
             if 300 <= metadata["status"] < 400 and metadata.get("location"):
-                enqueue(metadata["location"], url, level)
+                try:
+                    destination = normalize_url(urllib.parse.urljoin(url, metadata["location"]))
+                    destination_origin = origin(destination)
+                    if any(same_web_site(allowed_origin, destination_origin) for allowed_origin in allowed):
+                        allowed.add(destination_origin)
+                        enqueue(destination, url, level)
+                    elif AUTH_ROUTE.search(destination):
+                        result["external_auth"].append({
+                            "url": safe_url(destination), "source": safe_url(url),
+                            "status": "external_reference_not_visited",
+                        })
+                except ValueError:
+                    result["errors"].append({"url": safe_url(url), "error": "Invalid redirect omitted"})
                 continue
             if not 200 <= metadata["status"] < 300:
                 continue
@@ -196,6 +231,19 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                 for element in ET.fromstring(body).iter():
                     if element.tag.rsplit("}", 1)[-1] == "loc" and element.text:
                         enqueue(element.text, url, level + 1)
+            elif parts.path.endswith(("llms.txt", "llms-full.txt")) or (
+                metadata["content_type"].startswith("text/")
+                and parts.path.endswith(".txt")
+            ):
+                text = body.decode("utf-8", errors="replace")
+                candidates = MARKDOWN_LINK.findall(text) + PLAIN_URL.findall(text)
+                for candidate in candidates[:500]:
+                    linked = normalize_url(urllib.parse.urljoin(url, candidate))
+                    if origin(linked) in allowed:
+                        safe = safe_url(linked)
+                        if safe not in result["referenced_urls"] and len(result["referenced_urls"]) < 500:
+                            result["referenced_urls"].append(safe)
+                        enqueue(linked, url, level + 1)
             elif metadata["content_type"] in {"text/html", "application/xhtml+xml"}:
                 parser = LoginPage()
                 parser.feed(body.decode("utf-8", errors="replace"))
@@ -205,7 +253,7 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                         result["logins"].append({
                             "url": safe_url(url), "action": safe_url(action), "method": form["method"],
                             "input_types": form["input_types"], "submitted": False,
-                            "action_in_scope": origin(action) == allowed,
+                            "action_in_scope": origin(action) in allowed,
                         })
                 for link in parser.links:
                     enqueue(link, url, level + 1)

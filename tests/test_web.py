@@ -77,6 +77,33 @@ class WebDiscoveryTests(unittest.TestCase):
         self.assertNotIn("root:", json.dumps(result))
         self.assertNotIn("/etc/passwd", json.dumps(result))
 
+    def test_same_site_redirect_and_llms_links_are_discovered(self):
+        home = "https://app.example/"
+        pages = {
+            home: (b"", 301, "text/html", "https://www.app.example/"),
+            "https://www.app.example/": (
+                b"<html><a href='/product'>Product</a></html>", 200, "text/html", None,
+            ),
+            "https://app.example/robots.txt": (b"", 301, "text/plain", "https://www.app.example/robots.txt"),
+            "https://app.example/sitemap.xml": (b"", 404, "text/html", None),
+            "https://app.example/llms.txt": (b"", 301, "text/plain", "https://www.app.example/llms.txt"),
+            "https://app.example/llms-full.txt": (b"", 404, "text/plain", None),
+            "https://www.app.example/robots.txt": (b"User-agent: *", 200, "text/plain", None),
+            "https://www.app.example/llms.txt": (
+                b"# App\\n- [Product](https://www.app.example/product/)\\nhttps://www.app.example/docs/",
+                200, "text/plain", None,
+            ),
+            "https://www.app.example/product": (b"<html>product</html>", 200, "text/html", None),
+            "https://www.app.example/product/": (b"<html>product</html>", 200, "text/html", None),
+            "https://www.app.example/docs/": (b"<html>docs</html>", 200, "text/html", None),
+        }
+        seen, fetch = fetch_factory(pages)
+        result = discover_site(home, fetch=fetch, max_pages=20, seconds=5)
+        self.assertIn("https://www.app.example/product/", result["referenced_urls"])
+        self.assertIn("https://www.app.example/docs/", result["referenced_urls"])
+        self.assertIn("https://www.app.example/", seen)
+        self.assertFalse(any("evil.example" in url for url in seen))
+
     def test_private_targets_and_query_values_are_not_exported(self):
         with self.assertRaises(OSError):
             _read_public_url("http://127.0.0.1/admin?password=secret", 1)

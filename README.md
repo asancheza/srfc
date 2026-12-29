@@ -184,6 +184,11 @@ para ambas. Cada alerta conserva categoria, CWE/WASC cuando existen y una
 remediacion sugerida. No se aplican cambios automaticamente. Se usan los mismos
 limites y reglas in-band del perfil `broad`.
 
+El descubrimiento web tambien lee `robots.txt`, `sitemap.xml`, `llms.txt` y
+`llms-full.txt`. Extrae enlaces del mismo sitio o del alias `www`, registra las
+redirecciones permitidas y muestra las URLs publicas encontradas. Rutas externas,
+tokens de consulta y valores de formularios no se exportan.
+
 ## Que obtiene y que no
 
 - Nombres concretos en certificados publicos y direcciones DNS actuales.

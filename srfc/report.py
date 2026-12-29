@@ -246,6 +246,7 @@ def render_html(report: dict) -> str:
     if report.get("web") or report.get("dast"):
         page_rows = []
         form_rows = []
+        referenced_rows = []
         dast = report.get("dast", {})
         broad_lab = report.get("scope", {}).get("lab") and dast.get("profile") == "broad"
         for site in report.get("web", {}).get("sites", []):
@@ -259,6 +260,10 @@ def render_html(report: dict) -> str:
                     f'<tr><td class="mono">{escape(form["url"])}</td><td class="mono">{escape(form["action"])}</td>'
                     f'<td>{escape(form["method"])}</td><td>'
                     f'{"Password field; values not stored" if broad_lab else "Password field; never submitted"}</td></tr>'
+                )
+            for referenced in site.get("referenced_urls", []):
+                referenced_rows.append(
+                    f'<tr><td class="mono">{escape(referenced)}</td><td>Public manifest reference</td></tr>'
                 )
         alert_rows = "".join(
             f'<tr><td>{escape(item["name"])}</td><td>{escape(item["risk"])}</td>'
@@ -292,6 +297,9 @@ def render_html(report: dict) -> str:
             + '</tbody></table></div><h3>Password forms</h3><div class="table-wrap"><table><thead>'
             '<tr><th>PAGE</th><th>ACTION</th><th>METHOD</th><th>OBSERVATION</th></tr></thead><tbody>'
             + ("".join(form_rows) or '<tr><td colspan="4">No static password form observed; not proof of absence.</td></tr>')
+            + '</tbody></table></div><h3>Manifest and document URLs</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>URL</th><th>SOURCE</th></tr></thead><tbody>'
+            + ("".join(referenced_rows) or '<tr><td colspan="2">No manifest URLs extracted.</td></tr>')
             + '</tbody></table></div>'
             + (
                 f'<h3>OWASP ZAP / {escape(dast["status"])}</h3>'
