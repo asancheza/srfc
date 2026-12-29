@@ -17,6 +17,7 @@ HTML = """<!doctype html><html><body>
 <a href="https://idp.example/oauth/authorize?client_secret=hidden">SSO</a>
 <a href="/logout">Leave</a>
 <a href="https://evil.example/login">External login</a>
+<a href="https://assistant.example/?q=authorize+this+page">Not SSO</a>
 <form action="/session" method="post">
   <input type="hidden" name="csrf" value="secret-token">
   <input type="password" name="password" value="do-not-keep">
@@ -56,6 +57,8 @@ class WebDiscoveryTests(unittest.TestCase):
                        "source": home, "status": "external_reference_not_visited"}, result["external_auth"])
         self.assertNotIn("http://app.example/logout", seen)
         self.assertFalse(any("evil.example" in url for url in seen))
+        self.assertFalse(any("assistant.example" in item["url"] for item in result["external_auth"]))
+        self.assertTrue(any("assistant.example" in item["url"] for item in result["external_links"]))
         exported = json.dumps(result)
         self.assertNotIn("secret-token", exported)
         self.assertNotIn("do-not-keep", exported)
@@ -74,6 +77,9 @@ class WebDiscoveryTests(unittest.TestCase):
         result = discover_site(home, fetch=fetch, max_pages=5, seconds=5)
         self.assertFalse(any("evil.example" in url for url in seen))
         self.assertTrue(result["errors"])
+        self.assertEqual(result["http_errors"], [{
+            "url": "http://app.example/robots.txt", "status": 404, "content_type": "text/plain",
+        }])
         self.assertNotIn("root:", json.dumps(result))
         self.assertNotIn("/etc/passwd", json.dumps(result))
 

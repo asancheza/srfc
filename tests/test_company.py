@@ -8,6 +8,29 @@ from test_srfc import make_report, resolved
 
 
 class CompanyTests(unittest.TestCase):
+    def test_report_shows_rdap_registrar_visibly(self):
+        report = {
+            "schema_version": 1, "finished_at": "2026-01-01T00:00:00+00:00",
+            "scope": {"seeds": ["example.com"], "active": False},
+            "summary": {"candidates": 1, "hosts_with_public_addresses": 1,
+                        "open_tcp_endpoints": 0, "tcp_endpoints_checked": 0},
+            "assets": [], "warnings": [], "limitations": [], "sources": [],
+            "deferred_candidates": [], "ip_inventory": [], "dns_records": [],
+            "company": {
+                "contacts": [], "organizations": [], "websites": [], "mail_policies": [],
+                "website_enabled": False,
+                "domain_registration": [{
+                    "domain": "example.com", "source": "https://rdap.org/domain/example.com",
+                    "status": "ok", "registrar": ["Porkbun LLC"], "dnssec": False,
+                    "registration_status": ["active"],
+                }],
+            },
+        }
+        html = render_html(report)
+        self.assertIn("Domain registrar (RDAP / WHOIS)", html)
+        self.assertIn("Porkbun LLC", html)
+        self.assertIn("A registrar is not the company.", html)
+
     def test_role_mailboxes_only_and_organization_not_person(self):
         parser = PublicPage()
         parser.feed('''

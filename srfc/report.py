@@ -220,11 +220,25 @@ def render_html(report: dict) -> str:
             f'<td>{escape(item["confidence"])}</td></tr>'
             for item in company["contacts"]
         )
+        registration_rows = "".join(
+            f'<tr><td class="mono">{escape(item["domain"])}</td>'
+            f'<td>{escape(", ".join(item.get("registrar") or []) or "Not disclosed")}</td>'
+            f'<td>{escape(", ".join(str(value) for value in item.get("registration_status", [])) or "Unknown")}</td>'
+            f'<td>{escape("Signed" if item.get("dnssec") is True else "Not signed" if item.get("dnssec") is False else "Unknown")}</td>'
+            f'<td><a href="{escape(item.get("source", "#"))}" rel="noreferrer">RDAP source</a></td></tr>'
+            for item in company["domain_registration"]
+            if item.get("status") == "ok"
+        )
         company_html = (
             '<section class="info-panel" id="company"><div class="panel-heading">'
             '<h2>Organization &amp; published contacts</h2><span class="subtle">PUBLIC EVIDENCE</span></div>'
             '<p class="panel-note">Website metadata is self-declared. A registrar is not the company. '
             'Only published role mailboxes are included; no inferred addresses or personal contacts.</p>'
+            '<h3>Domain registrar (RDAP / WHOIS)</h3>'
+            '<div class="table-wrap"><table><thead><tr><th>DOMAIN</th><th>REGISTRAR</th>'
+            '<th>REGISTRATION STATUS</th><th>DNSSEC</th><th>SOURCE</th></tr></thead><tbody>'
+            + (registration_rows or '<tr><td colspan="5">Registrar not available from RDAP.</td></tr>')
+            + '</tbody></table></div>'
             '<div class="table-wrap"><table><thead><tr><th>ROLE MAILBOX</th><th>SOURCE URL</th><th>CONFIDENCE</th>'
             '</tr></thead><tbody>'
             + (contact_rows or '<tr><td colspan="3">No published role mailbox observed'
@@ -247,6 +261,8 @@ def render_html(report: dict) -> str:
         page_rows = []
         form_rows = []
         referenced_rows = []
+        external_rows = []
+        error_rows = []
         dast = report.get("dast", {})
         broad_lab = report.get("scope", {}).get("lab") and dast.get("profile") == "broad"
         for site in report.get("web", {}).get("sites", []):
@@ -264,6 +280,18 @@ def render_html(report: dict) -> str:
             for referenced in site.get("referenced_urls", []):
                 referenced_rows.append(
                     f'<tr><td class="mono">{escape(referenced)}</td><td>Public manifest reference</td></tr>'
+                )
+            for linked in site.get("external_links", []):
+                external_rows.append(
+                    f'<tr><td class="mono">{escape(linked["url"])}</td>'
+                    f'<td class="mono">{escape(linked["source"])}</td>'
+                    '<td>Not visited; external origin</td></tr>'
+                )
+            for problem in site.get("http_errors", []):
+                error_rows.append(
+                    f'<tr><td class="mono">{escape(problem["url"])}</td>'
+                    f'<td><span class="status error">{escape(problem["status"])}</span></td>'
+                    f'<td>{escape(problem["content_type"])}</td></tr>'
                 )
         alert_rows = "".join(
             f'<tr><td>{escape(item["name"])}</td><td>{escape(item["risk"])}</td>'
@@ -291,18 +319,44 @@ def render_html(report: dict) -> str:
                 '<p class="panel-note">Same-origin GET discovery; external SSO references are not visited. '
                 'No JavaScript: SPA forms and DOM-based XSS may be missed. Query values and bodies are omitted.</p>'
             )
-            + '<div class="table-wrap"><table><thead><tr><th>PAGE</th><th>STATUS</th><th>CONTENT TYPE</th><th>BYTES</th>'
+            + '<div class="web-tabs" role="tablist" aria-label="Web and DAST views">'
+            f'<button type="button" role="tab" class="web-tab active" data-web-tab="pages" '
+            f'aria-selected="true">Pages <span>{len(page_rows)}</span></button>'
+            f'<button type="button" role="tab" class="web-tab" data-web-tab="urls" '
+            f'aria-selected="false">URLs <span>{len(referenced_rows)}</span></button>'
+            f'<button type="button" role="tab" class="web-tab" data-web-tab="forms" '
+            f'aria-selected="false">Forms <span>{len(form_rows)}</span></button>'
+            f'<button type="button" role="tab" class="web-tab" data-web-tab="errors" '
+            f'aria-selected="false">HTTP errors <span>{len(error_rows)}</span></button>'
+            f'<button type="button" role="tab" class="web-tab" data-web-tab="external" '
+            f'aria-selected="false">External <span>{len(external_rows)}</span></button>'
+            f'<button type="button" role="tab" class="web-tab" data-web-tab="zap" '
+            f'aria-selected="false">ZAP <span>{len(dast.get("alerts", []))}</span></button>'
+            '<button type="button" role="tab" class="web-tab" data-web-tab="evidence" '
+            'aria-selected="false">Evidence</button>'
+            '</div><div class="web-screen" data-web-screen="pages"><div class="table-wrap">'
+            '<table><thead><tr><th>PAGE</th><th>STATUS</th><th>CONTENT TYPE</th><th>BYTES</th>'
             '</tr></thead><tbody>'
             + ("".join(page_rows) or '<tr><td colspan="4">No pages collected.</td></tr>')
-            + '</tbody></table></div><h3>Password forms</h3><div class="table-wrap"><table><thead>'
+            + '</tbody></table></div></div><div class="web-screen" data-web-screen="forms" hidden>'
+            '<h3>Password and registration forms</h3><div class="table-wrap"><table><thead>'
             '<tr><th>PAGE</th><th>ACTION</th><th>METHOD</th><th>OBSERVATION</th></tr></thead><tbody>'
             + ("".join(form_rows) or '<tr><td colspan="4">No static password form observed; not proof of absence.</td></tr>')
-            + '</tbody></table></div><h3>Manifest and document URLs</h3><div class="table-wrap"><table><thead>'
+            + '</tbody></table></div></div><div class="web-screen" data-web-screen="urls" hidden>'
+            '<h3>Manifest and document URLs</h3><div class="table-wrap"><table><thead>'
             '<tr><th>URL</th><th>SOURCE</th></tr></thead><tbody>'
             + ("".join(referenced_rows) or '<tr><td colspan="2">No manifest URLs extracted.</td></tr>')
-            + '</tbody></table></div>'
+            + '</tbody></table></div></div><div class="web-screen" data-web-screen="errors" hidden>'
+            '<h3>HTTP 4xx / 5xx observations</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>URL</th><th>STATUS</th><th>CONTENT TYPE</th></tr></thead><tbody>'
+            + ("".join(error_rows) or '<tr><td colspan="3">No HTTP error response observed in fetched pages.</td></tr>')
+            + '</tbody></table></div></div><div class="web-screen" data-web-screen="external" hidden>'
+            '<h3>External references</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>URL</th><th>SOURCE PAGE</th><th>OBSERVATION</th></tr></thead><tbody>'
+            + ("".join(external_rows) or '<tr><td colspan="3">No external reference recorded.</td></tr>')
+            + '</tbody></table></div></div>'
             + (
-                f'<h3>OWASP ZAP / {escape(dast["status"])}</h3>'
+                f'<div class="web-screen" data-web-screen="zap" hidden><h3>OWASP ZAP / {escape(dast["status"])}</h3>'
                 + (
                     f'<p class="panel-note">Authorized seed: '
                     f'<span class="mono">{escape(scope.get("requested_dast_target", dast.get("target", "")))}</span>. '
@@ -320,10 +374,15 @@ def render_html(report: dict) -> str:
                 + (alert_rows or '<tr><td colspan="6">No selected-rule alert recorded; coverage may be incomplete.</td></tr>')
                 + '</tbody></table></div>'
                 + coverage_note
-                if dast else ""
+                + '</div>'
+                if dast else
+                '<div class="web-screen" data-web-screen="zap" hidden>'
+                '<p class="panel-note">ZAP was not run in this report. Run <span class="mono">srfc zap URL --authorized</span> '
+                'separately for an authorized DAST assessment.</p></div>'
             )
-            + '<details><summary>Scope, external auth references, errors &amp; redacted evidence</summary>'
-            f'<pre>{escape(json.dumps({"web": report.get("web"), "dast": dast}, indent=2))}</pre></details></section>'
+            + '<div class="web-screen" data-web-screen="evidence" hidden>'
+            '<details open><summary>Scope, external auth references, errors &amp; redacted evidence</summary>'
+            f'<pre>{escape(json.dumps({"web": report.get("web"), "dast": dast}, indent=2))}</pre></details></div></section>'
         )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'

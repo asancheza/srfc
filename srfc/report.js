@@ -54,6 +54,21 @@
         item.classList.toggle("active", item === link));
     });
   }
+  const webTabs = [...document.querySelectorAll("[data-web-tab]")];
+  const webScreens = [...document.querySelectorAll("[data-web-screen]")];
+  for (const tab of webTabs) {
+    tab.addEventListener("click", () => {
+      const name = tab.dataset.webTab;
+      for (const other of webTabs) {
+        const active = other === tab;
+        other.classList.toggle("active", active);
+        other.setAttribute("aria-selected", String(active));
+      }
+      for (const screen of webScreens) {
+        screen.hidden = screen.dataset.webScreen !== name;
+      }
+    });
+  }
   document.addEventListener("keydown", event => {
     if (event.key === "/" && !event.ctrlKey && !event.metaKey &&
         !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {

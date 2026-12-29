@@ -17,7 +17,7 @@ from .core import PinnedHTTPConnection, PinnedHTTPSConnection, normalize_host, r
 BODY_LIMIT = 512 * 1024
 SENSITIVE_ROUTE = re.compile(
     r"(?:logout|signout|delete|remove|destroy|checkout|payment|purchase|unsubscribe|"
-    r"reset|recover|forgot|register|signup)", re.I,
+    r"reset|recover|forgot)", re.I,
 )
 SENSITIVE_QUERY = re.compile(r"(?:token|secret|password|session|code|state|action|command|delete)", re.I)
 AUTH_ROUTE = re.compile(r"(?:login|signin|sign-in|oauth|saml|authorize|sso)", re.I)
@@ -71,7 +71,7 @@ def _read_public_url(url: str, timeout: float) -> tuple[bytes, dict]:
     connection = connection_type(parts.hostname, address, port, timeout)
     try:
         connection.request("GET", urllib.parse.urlunsplit(("", "", parts.path, parts.query, "")),
-                           headers={"User-Agent": "srfc/web-discovery", "Accept-Encoding": "identity"})
+                           headers={"User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"})
         response = connection.getresponse()
         body = response.read(BODY_LIMIT + 1)
         if len(body) > BODY_LIMIT:
@@ -125,6 +125,11 @@ def same_web_site(left, right):
     )
 
 
+def is_auth_reference(url):
+    parts = urllib.parse.urlsplit(url)
+    return bool(AUTH_ROUTE.search(urllib.parse.unquote(parts.path)))
+
+
 class LoginPage(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -162,16 +167,26 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                    (urllib.parse.urljoin(base, "llms.txt"), 0),
                    (urllib.parse.urljoin(base, "llms-full.txt"), 0)])
     result = {"seed": safe_url(seed), "pages": [], "logins": [], "external_auth": [],
-              "referenced_urls": [], "errors": [], "requests": 0, "limited": False}
+              "external_links": [], "http_errors": [], "referenced_urls": [],
+              "errors": [], "requests": 0, "limited": False}
     visited = set()
     deadline = time.monotonic() + seconds
+
+    def record_external(url, current):
+        candidate = {
+            "url": safe_url(url), "source": safe_url(current),
+            "status": "external_reference_not_visited",
+        }
+        if candidate not in result["external_links"] and len(result["external_links"]) < 100:
+            result["external_links"].append(candidate)
 
     def enqueue(raw, current, level):
         try:
             url = normalize_url(urllib.parse.urljoin(current, raw))
             linked_origin = origin(url)
             if linked_origin not in allowed:
-                if AUTH_ROUTE.search(url):
+                record_external(url, current)
+                if is_auth_reference(url):
                     candidate = {"url": safe_url(url), "source": safe_url(current),
                                  "status": "external_reference_not_visited"}
                     if candidate not in result["external_auth"] and len(result["external_auth"]) < 100:
@@ -204,6 +219,11 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                 raise OSError("Web response exceeded 512 KiB")
             page = {"url": safe_url(url), **{key: metadata[key] for key in ["status", "content_type", "bytes"]}}
             result["pages"].append(page)
+            if metadata["status"] >= 400:
+                result["http_errors"].append({
+                    "url": safe_url(url), "status": metadata["status"],
+                    "content_type": metadata["content_type"],
+                })
             if 300 <= metadata["status"] < 400 and metadata.get("location"):
                 try:
                     destination = normalize_url(urllib.parse.urljoin(url, metadata["location"]))
@@ -211,11 +231,13 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                     if any(same_web_site(allowed_origin, destination_origin) for allowed_origin in allowed):
                         allowed.add(destination_origin)
                         enqueue(destination, url, level)
-                    elif AUTH_ROUTE.search(destination):
+                    elif is_auth_reference(destination):
                         result["external_auth"].append({
                             "url": safe_url(destination), "source": safe_url(url),
                             "status": "external_reference_not_visited",
                         })
+                    else:
+                        record_external(destination, url)
                 except ValueError:
                     result["errors"].append({"url": safe_url(url), "error": "Invalid redirect omitted"})
                 continue
@@ -244,6 +266,8 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                         if safe not in result["referenced_urls"] and len(result["referenced_urls"]) < 500:
                             result["referenced_urls"].append(safe)
                         enqueue(linked, url, level + 1)
+                    else:
+                        record_external(linked, url)
             elif metadata["content_type"] in {"text/html", "application/xhtml+xml"}:
                 parser = LoginPage()
                 parser.feed(body.decode("utf-8", errors="replace"))

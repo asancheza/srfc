@@ -154,6 +154,16 @@ footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10
 #ip-inventory th:nth-child(6) { width: 10%; }
 .info-panel .table-wrap { min-height: 0; max-height: 440px; }
 .info-panel td { vertical-align: top; }
+.web-tabs { display: flex; gap: 4px; margin: 0 0 14px; padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: #0b0c0e; overflow-x: auto; }
+.web-tab { flex: 0 0 auto; display: flex; align-items: center; gap: 7px; min-height: 31px; padding: 6px 10px; border-radius: 4px; background: transparent; color: var(--muted); font-size: 10px; }
+.web-tab span { min-width: 17px; padding: 0 4px; border-radius: 3px; background: #202127; color: #858a95; font: 8px/17px var(--mono); text-align: center; }
+.web-tab:hover { background: #18191d; color: var(--text); }
+.web-tab.active { background: #242231; color: #cfcbff; }
+.web-tab.active span { background: #35314b; color: #c7c0ff; }
+.web-screen { min-height: 420px; }
+.web-screen .table-wrap { max-height: min(62vh, 620px); }
+.web-screen h3 { margin-top: 0; }
+.web-screen > details { min-height: 420px; }
 td small { display: block; color: var(--muted); font-size: 9px; margin-top: 5px; }
 .asn { display: inline-block; padding: 1px 5px; background: #232130; color: #b7acf8; border: 1px solid #39324f; border-radius: 4px; font-size: 9px; }
 .dns-value { max-width: 650px; min-width: 180px; white-space: normal; overflow-wrap: anywhere; }
