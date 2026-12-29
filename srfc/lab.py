@@ -389,6 +389,9 @@ def sanitized_alert(
         return None
     if allowed_origin and origin(url) != allowed_origin:
         return None
+    parameter = str(alert.get("param") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.:$ -]{1,64}", parameter):
+        parameter = ""
     remediation = REMEDIATIONS.get(identifier)
     description = remediation[0] if remediation else "Review and independently validate this scanner observation."
     suggestion = remediation[1] if remediation else (
@@ -402,6 +405,9 @@ def sanitized_alert(
         "confidence": confidence,
         "request": {"method": method, "url": url},
         "response": response,
+        "parameter": parameter,
+        "occurrences": 1,
+        "affected_urls": [url],
         "category": description,
         "cwe_id": int(cwe) if re.fullmatch(r"\d{1,5}", cwe) else None,
         "wasc_id": int(wasc) if re.fullmatch(r"\d{1,3}", wasc) else None,
@@ -441,17 +447,31 @@ def collect_alerts(container, key, rules, allow_other=False, target=LAB_URL):
             result.append(sanitized_alert(
                 {**alert, "url": target}, rules, response, allow_other, allowed_host, target, origin(target)
             ))
-    unique = []
-    seen = set()
+    grouped = {}
     order = {"High": 0, "Medium": 1, "Low": 2, "Informational": 3, "Unknown": 4}
-    for item in sorted(
-        (item for item in result if item),
-        key=lambda item: (0 if item["rule_id"] in rules else 1, order.get(item["risk"], 5)),
-    ):
-        identity = (item["rule_id"], item["request"]["method"], item["request"]["url"])
-        if identity not in seen:
-            seen.add(identity)
-            unique.append(item)
+    for item in (item for item in result if item):
+        active = item["rule_id"] in rules
+        identity = (
+            item["rule_id"],
+            item.get("parameter", ""),
+            item["request"]["method"] if active else "",
+            item["request"]["url"] if active else "",
+        )
+        if identity not in grouped:
+            grouped[identity] = item
+        else:
+            grouped[identity]["occurrences"] += 1
+            url = item["request"]["url"]
+            if len(grouped[identity]["affected_urls"]) < 20 and url not in grouped[identity]["affected_urls"]:
+                grouped[identity]["affected_urls"].append(url)
+    unique = sorted(
+        grouped.values(),
+        key=lambda item: (
+            0 if item["rule_id"] in rules else 1,
+            order.get(item["risk"], 5),
+            item["rule_id"],
+        ),
+    )
     return unique[:80], max(0, len(unique) - 80)
 
 
