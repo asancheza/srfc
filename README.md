@@ -189,6 +189,14 @@ El descubrimiento web tambien lee `robots.txt`, `sitemap.xml`, `llms.txt` y
 redirecciones permitidas y muestra las URLs publicas encontradas. Rutas externas,
 tokens de consulta y valores de formularios no se exportan.
 
+Tambien descarga JavaScript del mismo origen, sin ejecutarlo, e identifica
+endpoints usados por `fetch`, Axios, XHR y configuraciones de URL. Registra
+formularios GET/POST y sus tipos de campo, pero no los envia. ZAP prioriza esos
+endpoints, formularios GET, plantillas de login y rutas con parametros. Los
+POST siguen clasificados como observaciones hasta disponer de una sesion y
+payloads autorizados; nunca se generan credenciales ni operaciones destructivas.
+`--web-max-pages` (10-200) y `--web-seconds` (10-300) ajustan el presupuesto.
+
 ## Que obtiene y que no
 
 - Nombres concretos en certificados publicos y direcciones DNS actuales.

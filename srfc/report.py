@@ -261,6 +261,7 @@ def render_html(report: dict) -> str:
         page_rows = []
         form_rows = []
         referenced_rows = []
+        endpoint_rows = []
         external_rows = []
         error_rows = []
         dast = report.get("dast", {})
@@ -271,7 +272,7 @@ def render_html(report: dict) -> str:
                     f'<tr><td class="mono">{escape(page["url"])}</td><td>{escape(page["status"])}</td>'
                     f'<td>{escape(page["content_type"])}</td><td>{escape(page["bytes"])}</td></tr>'
                 )
-            for form in site["logins"]:
+            for form in site.get("forms", site["logins"]):
                 form_rows.append(
                     f'<tr><td class="mono">{escape(form["url"])}</td><td class="mono">{escape(form["action"])}</td>'
                     f'<td>{escape(form["method"])}</td><td>'
@@ -280,6 +281,13 @@ def render_html(report: dict) -> str:
             for referenced in site.get("referenced_urls", []):
                 referenced_rows.append(
                     f'<tr><td class="mono">{escape(referenced)}</td><td>Public manifest reference</td></tr>'
+                )
+            for endpoint in site.get("endpoints", []):
+                endpoint_rows.append(
+                    f'<tr><td>{escape(endpoint["method"])}</td>'
+                    f'<td class="mono">{escape(endpoint["url"])}</td>'
+                    f'<td class="mono">{escape(endpoint["source"])}</td>'
+                    f'<td>{escape(endpoint["kind"])}</td></tr>'
                 )
             for linked in site.get("external_links", []):
                 external_rows.append(
@@ -293,12 +301,48 @@ def render_html(report: dict) -> str:
                     f'<td><span class="status error">{escape(problem["status"])}</span></td>'
                     f'<td>{escape(problem["content_type"])}</td></tr>'
                 )
+        active_rules = set(dast.get("engine", {}).get("rules", {}))
+        alert_groups = {}
+        for item in dast.get("alerts", []):
+            active_finding = item["rule_id"] in active_rules
+            identity = (
+                item["rule_id"],
+                item.get("parameter", ""),
+                item["request"]["method"] if active_finding else "",
+                item["request"]["url"] if active_finding else "",
+            )
+            if identity not in alert_groups:
+                alert_groups[identity] = {
+                    **item,
+                    "occurrences": item.get("occurrences", 1),
+                    "affected_urls": list(item.get("affected_urls") or [item["request"]["url"]])[:20],
+                }
+                continue
+            grouped = alert_groups[identity]
+            grouped["occurrences"] += item.get("occurrences", 1)
+            for url in item.get("affected_urls") or [item["request"]["url"]]:
+                if len(grouped["affected_urls"]) < 20 and url not in grouped["affected_urls"]:
+                    grouped["affected_urls"].append(url)
+        grouped_alerts = sorted(
+            alert_groups.values(),
+            key=lambda item: ({"High": 0, "Medium": 1, "Low": 2, "Informational": 3}.get(item["risk"], 4), item["name"]),
+        )
         alert_rows = "".join(
             f'<tr><td>{escape(item["name"])}</td><td>{escape(item["risk"])}</td>'
-            f'<td>{escape(item["confidence"])}</td><td>Unverified scanner alert</td>'
-            f'<td class="mono">{escape(item["request"]["url"])}</td>'
-            f'<td>{escape(item.get("remediation") or "Independently validate and remediate.")}</td></tr>'
-            for item in dast.get("alerts", [])
+            f'<td>{escape(item["confidence"])}</td><td>{escape(item.get("occurrences", 1))}</td>'
+            f'<td class="remediation-cell"><strong>Suggested fix</strong>'
+            f'<span class="finding-classification">Unverified scanner alert</span>'
+            f'<p>{escape(item.get("remediation") or "Independently validate and remediate.")}</p>'
+            f'<small>Autoremediation: not applied — '
+            f'{escape(item.get("autoremediation", {}).get("reason") or "manual review required")}</small>'
+            f'<details><summary>Sample and affected URLs</summary>'
+            f'<p class="mono">{escape(item["request"]["url"])}</p>'
+            + "".join(
+                f'<p class="mono">{escape(url)}</p>'
+                for url in item.get("affected_urls", [])[1:20]
+            )
+            + '</details></td></tr>'
+            for item in grouped_alerts
         )
         coverage = dast.get("coverage") or {}
         coverage_note = (
@@ -326,6 +370,8 @@ def render_html(report: dict) -> str:
             f'aria-selected="true">Pages <span>{len(page_rows)}</span></button>'
             f'<button type="button" role="tab" class="web-tab" data-web-tab="urls" '
             f'aria-selected="false">URLs <span>{len(referenced_rows)}</span></button>'
+            f'<button type="button" role="tab" class="web-tab" data-web-tab="endpoints" '
+            f'aria-selected="false">Endpoints <span>{len(endpoint_rows)}</span></button>'
             f'<button type="button" role="tab" class="web-tab" data-web-tab="forms" '
             f'aria-selected="false">Forms <span>{len(form_rows)}</span></button>'
             f'<button type="button" role="tab" class="web-tab" data-web-tab="errors" '
@@ -333,7 +379,7 @@ def render_html(report: dict) -> str:
             f'<button type="button" role="tab" class="web-tab" data-web-tab="external" '
             f'aria-selected="false">External <span>{len(external_rows)}</span></button>'
             f'<button type="button" role="tab" class="web-tab" data-web-tab="zap" '
-            f'aria-selected="false">ZAP <span>{len(dast.get("alerts", []))}</span></button>'
+            f'aria-selected="false">ZAP <span>{len(grouped_alerts)}</span></button>'
             '<button type="button" role="tab" class="web-tab" data-web-tab="evidence" '
             'aria-selected="false">Evidence</button>'
             '</div><div class="web-screen" data-web-screen="pages"><div class="table-wrap">'
@@ -348,6 +394,10 @@ def render_html(report: dict) -> str:
             '<h3>Manifest and document URLs</h3><div class="table-wrap"><table><thead>'
             '<tr><th>URL</th><th>SOURCE</th></tr></thead><tbody>'
             + ("".join(referenced_rows) or '<tr><td colspan="2">No manifest URLs extracted.</td></tr>')
+            + '</tbody></table></div></div><div class="web-screen" data-web-screen="endpoints" hidden>'
+            '<h3>JavaScript-discovered endpoints</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>METHOD</th><th>URL</th><th>SOURCE</th><th>KIND</th></tr></thead><tbody>'
+            + ("".join(endpoint_rows) or '<tr><td colspan="4">No same-origin JavaScript endpoint observed.</td></tr>')
             + '</tbody></table></div></div><div class="web-screen" data-web-screen="errors" hidden>'
             '<h3>HTTP 4xx / 5xx observations</h3><div class="table-wrap"><table><thead>'
             '<tr><th>URL</th><th>STATUS</th><th>CONTENT TYPE</th></tr></thead><tbody>'
@@ -370,10 +420,10 @@ def render_html(report: dict) -> str:
                     'not independently confirmed vulnerabilities.</p>'
                 )
                 + '<div class="table-wrap"><table><thead>'
-                '<tr><th>RULE</th><th>ENGINE RISK</th><th>ENGINE CONFIDENCE</th><th>CLASSIFICATION</th>'
-                '<th>URL</th><th>SUGGESTED REMEDIATION</th>'
+                '<tr><th>RULE</th><th>ENGINE RISK</th><th>ENGINE CONFIDENCE</th>'
+                '<th>OCCURRENCES</th><th>ACTION / REMEDIATION</th>'
                 '</tr></thead><tbody>'
-                + (alert_rows or '<tr><td colspan="6">No selected-rule alert recorded; coverage may be incomplete.</td></tr>')
+                + (alert_rows or '<tr><td colspan="5">No selected-rule alert recorded; coverage may be incomplete.</td></tr>')
                 + '</tbody></table></div>'
                 + coverage_note
                 + '</div>'

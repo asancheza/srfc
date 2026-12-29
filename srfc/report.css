@@ -164,6 +164,19 @@ footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10
 .web-screen .table-wrap { max-height: min(62vh, 620px); }
 .web-screen h3 { margin-top: 0; }
 .web-screen > details { min-height: 420px; }
+.web-screen[data-web-screen="zap"] table { white-space: normal; table-layout: fixed; min-width: 860px; }
+.web-screen[data-web-screen="zap"] th:nth-child(1) { width: 22%; }
+.web-screen[data-web-screen="zap"] th:nth-child(2) { width: 10%; }
+.web-screen[data-web-screen="zap"] th:nth-child(3) { width: 12%; }
+.web-screen[data-web-screen="zap"] th:nth-child(4) { width: 9%; }
+.web-screen[data-web-screen="zap"] th:nth-child(5) { width: 47%; }
+.remediation-cell { min-width: 360px; line-height: 1.7; overflow-wrap: anywhere; white-space: normal; }
+.remediation-cell strong { color: #d8d4f8; font-weight: 500; }
+.finding-classification { display: block; margin-top: 3px; color: var(--muted); font-size: 8px; letter-spacing: .4px; text-transform: uppercase; }
+.remediation-cell p { margin: 5px 0; color: #b0b4c0; }
+.remediation-cell small { display: block; margin: 8px 0; color: var(--muted); line-height: 1.6; }
+.remediation-cell details { margin-top: 8px; }
+.remediation-cell details p { font-size: 9px; }
 td small { display: block; color: var(--muted); font-size: 9px; margin-top: 5px; }
 .asn { display: inline-block; padding: 1px 5px; background: #232130; color: #b7acf8; border: 1px solid #39324f; border-radius: 4px; font-size: 9px; }
 .dns-value { max-width: 650px; min-width: 180px; white-space: normal; overflow-wrap: anywhere; }

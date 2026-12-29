@@ -23,6 +23,16 @@ SENSITIVE_QUERY = re.compile(r"(?:token|secret|password|session|code|state|actio
 AUTH_ROUTE = re.compile(r"(?:login|signin|sign-in|oauth|saml|authorize|sso)", re.I)
 MARKDOWN_LINK = re.compile(r"\[[^\]\r\n]{1,200}\]\(([^)\s]{1,2048})\)")
 PLAIN_URL = re.compile(r"https?://[^\s<>{}\[\]\"')]{1,2048}", re.I)
+JS_ENDPOINTS = (
+    ("GET", re.compile(r"""(?:fetch)\s*\(\s*["']([^"']{1,2048})["']""", re.I)),
+    ("GET", re.compile(r"""(?:axios|get|XMLHttpRequest\.prototype\.open)\s*(?:\.get)?\s*\(\s*["']([^"']{1,2048})["']""", re.I)),
+    ("POST", re.compile(r"""(?:axios|(?:\$\.)?)\.?(?:post)\s*\(\s*["']([^"']{1,2048})["']""", re.I)),
+    ("UNKNOWN", re.compile(r"""(?:url|endpoint|graphqlEndpoint)\s*:\s*["']([^"']{1,2048})["']""", re.I)),
+)
+JS_API_PATH = re.compile(
+    r"""["'](\/(?:api|graphql|rest|v\d+|search|cart|checkout|account|customer|session|login|register)[^"'` ]{0,2048})["']""",
+    re.I,
+)
 
 
 def normalize_url(value: str) -> str:
@@ -135,7 +145,10 @@ class LoginPage(HTMLParser):
         super().__init__()
         self.links = []
         self.forms = []
+        self.scripts = []
+        self.inline_scripts = []
         self.form = None
+        self.script = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -146,6 +159,11 @@ class LoginPage(HTMLParser):
                 self.links.append(ajax_template)
             if link:
                 self.links.append(link)
+        elif tag == "script":
+            self.script = True
+            source = attrs.get("src")
+            if source and len(self.scripts) < 100:
+                self.scripts.append(source)
         elif tag == "form" and len(self.forms) < 20:
             method = attrs.get("method", "get").upper()
             self.form = {"action": attrs.get("action", ""), "method": method if method in {"GET", "POST"} else "OTHER",
@@ -161,6 +179,44 @@ class LoginPage(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "form":
             self.form = None
+        elif tag == "script":
+            self.script = False
+
+    def handle_data(self, data):
+        if self.script and len(self.inline_scripts) < 50 and data.strip():
+            self.inline_scripts.append(data[:BODY_LIMIT])
+
+
+def js_endpoints(text):
+    found = []
+    for method, pattern in JS_ENDPOINTS:
+        found.extend((method, value) for value in pattern.findall(text))
+    found.extend(("UNKNOWN", value) for value in JS_API_PATH.findall(text))
+    unique = []
+    seen = set()
+    for method, value in found:
+        identity = (method, value)
+        if identity not in seen and len(unique) < 500:
+            seen.add(identity)
+            unique.append(identity)
+    return unique
+
+
+def useful_endpoint_path(url):
+    path = urllib.parse.urlsplit(url).path.lower()
+    return not (
+        path.startswith(("/static/", "/assets/", "/_astro/", "/media/", "/fonts/", "/vendor/"))
+        or path.endswith((".css", ".js", ".mjs", ".cjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico"))
+    )
+
+
+def form_record(url, form, allowed):
+    action = normalize_url(urllib.parse.urljoin(url, form["action"] or url))
+    return {
+        "url": safe_url(url), "action": safe_url(action), "method": form["method"],
+        "input_types": form["input_types"], "submitted": False,
+        "action_in_scope": origin(action) in allowed,
+    }
 
 
 def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, seconds=30) -> dict:
@@ -172,7 +228,7 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                    (urllib.parse.urljoin(base, "llms.txt"), 0),
                    (urllib.parse.urljoin(base, "llms-full.txt"), 0)])
     result = {"seed": safe_url(seed), "pages": [], "logins": [], "external_auth": [],
-              "external_links": [], "http_errors": [], "referenced_urls": [],
+              "external_links": [], "http_errors": [], "referenced_urls": [], "endpoints": [], "forms": [],
               "errors": [], "requests": 0, "limited": False, "_candidate_urls": []}
     visited = set()
     deadline = time.monotonic() + seconds
@@ -290,15 +346,45 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                 parser = LoginPage()
                 parser.feed(body.decode("utf-8", errors="replace"))
                 for form in parser.forms:
-                    action = normalize_url(urllib.parse.urljoin(url, form["action"] or url))
+                    record = form_record(url, form, allowed)
+                    result["forms"].append(record)
                     if "password" in form["input_types"]:
-                        result["logins"].append({
-                            "url": safe_url(url), "action": safe_url(action), "method": form["method"],
-                            "input_types": form["input_types"], "submitted": False,
-                            "action_in_scope": origin(action) in allowed,
-                        })
+                        result["logins"].append(record)
+                    if form["method"] == "GET":
+                        enqueue(form["action"] or url, url, level + 1, priority=True)
+                for script in parser.scripts:
+                    enqueue(script, url, level + 1, priority=True)
                 for link in parser.links:
                     enqueue(link, url, level + 1)
+                for inline in parser.inline_scripts:
+                    for method, endpoint in js_endpoints(inline):
+                        linked = normalize_url(urllib.parse.urljoin(url, endpoint))
+                        if origin(linked) in allowed and useful_endpoint_path(linked):
+                            candidate = {
+                                "url": safe_url(linked), "method": method,
+                                "source": safe_url(url), "kind": "inline_javascript",
+                            }
+                            if candidate not in result["endpoints"] and len(result["endpoints"]) < 1000:
+                                result["endpoints"].append(candidate)
+                                enqueue(linked, url, level + 1, priority=True)
+            elif (
+                "javascript" in metadata["content_type"]
+                or parts.path.lower().endswith((".js", ".mjs", ".cjs"))
+            ):
+                for method, endpoint in js_endpoints(body.decode("utf-8", errors="replace")):
+                    try:
+                        linked = normalize_url(urllib.parse.urljoin(url, endpoint))
+                    except ValueError:
+                        continue
+                    if origin(linked) not in allowed or not useful_endpoint_path(linked):
+                        continue
+                    candidate = {
+                        "url": safe_url(linked), "method": method,
+                        "source": safe_url(url), "kind": "javascript",
+                    }
+                    if candidate not in result["endpoints"] and len(result["endpoints"]) < 1000:
+                        result["endpoints"].append(candidate)
+                        enqueue(linked, url, level + 1, priority=True)
         except (OSError, ValueError, http.client.HTTPException, ET.ParseError):
             result["errors"].append({"url": safe_url(url), "error": "Fetch or parse failed; response not retained"})
     result["limited"] = result["limited"] or bool(queue)
@@ -322,11 +408,12 @@ def enrich_web(report: dict, urls: list[str], max_pages: int = 20, seconds: int 
         requests += site["requests"]
         if site["errors"] or site["limited"]:
             report["warnings"].append(f"Web discovery incomplete for {site['seed']}")
-    report["web"] = {"sites": sites, "requests": requests, "javascript": False}
+    report["web"] = {"sites": sites, "requests": requests, "javascript": True}
     report["scope"]["web_discovery"] = {"max_requests": max_pages, "seconds": seconds, "depth": 2}
     report["limitations"].append(
         "Web discovery sends bounded GET requests within each exact origin, never submits forms, "
-        "and does not execute JavaScript. SPA login forms can remain undiscovered. Bodies and input values are not exported."
+        "and downloads but does not execute JavaScript. Same-origin JS may expose endpoints, but client-only workflows "
+        "can remain undiscovered. Bodies and input values are not exported."
     )
 
 

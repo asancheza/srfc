@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 from srfc.cli import main
-from srfc.lab import canonical_redirect_target, external_target, sanitized_alert
+from srfc.lab import canonical_redirect_target, collect_alerts, external_target, sanitized_alert
 from srfc.lab_guard import Budget, allowed_request, handler_for
 from srfc.report import render_html
 from srfc.web import _read_public_url, discover_site, safe_url
@@ -62,7 +62,8 @@ class WebDiscoveryTests(unittest.TestCase):
         exported = json.dumps(result)
         self.assertNotIn("secret-token", exported)
         self.assertNotIn("do-not-keep", exported)
-        self.assertNotIn("hidden", exported.split("client_secret=")[-1])
+        self.assertNotIn("secret-token", exported)
+        self.assertNotIn("client_secret=hidden", exported)
 
     def test_ajax_login_template_and_sitemap_index_are_prioritized(self):
         home = "https://shop.example/"
@@ -99,6 +100,41 @@ class WebDiscoveryTests(unittest.TestCase):
         self.assertIn("https://shop.example/product-two", result["referenced_urls"])
         self.assertIn("https://shop.example/template/login", seen)
         self.assertEqual(result["logins"][0]["action"], "https://shop.example/session")
+
+    def test_same_origin_javascript_endpoints_and_non_auth_forms_are_discovered(self):
+        home = "https://shop.example/"
+        pages = {
+            home: (
+                b'<script src="/assets/app.js"></script><form action="/search" method="get">'
+                b'<input name="q" type="search"></form>',
+                200, "text/html", None,
+            ),
+            "https://shop.example/robots.txt": (b"", 404, "text/plain", None),
+            "https://shop.example/sitemap.xml": (b"", 404, "text/plain", None),
+            "https://shop.example/llms.txt": (b"", 404, "text/plain", None),
+            "https://shop.example/llms-full.txt": (b"", 404, "text/plain", None),
+            "https://shop.example/assets/app.js": (
+                b'fetch("/api/products?q=test"); axios.post("/api/cart"); window.url="/graphql";',
+                200, "application/javascript", None,
+            ),
+            "https://shop.example/api/products?q=test": (b"{}", 200, "application/json", None),
+            "https://shop.example/api/cart": (b"{}", 200, "application/json", None),
+            "https://shop.example/graphql": (b"{}", 200, "application/json", None),
+            "https://shop.example/search": (b"<html>search</html>", 200, "text/html", None),
+        }
+        seen, fetch = fetch_factory(pages)
+        result = discover_site(home, fetch=fetch, max_pages=15, seconds=5)
+        self.assertEqual(result["forms"][0]["action"], "https://shop.example/search")
+        self.assertIn("https://shop.example/assets/app.js", seen)
+        self.assertTrue(any(
+            endpoint["url"] == "https://shop.example/api/products?q=%5Bredacted%5D"
+            for endpoint in result["endpoints"]
+        ))
+        self.assertTrue(any(
+            endpoint["url"] == "https://shop.example/api/cart" and endpoint["method"] == "POST"
+            for endpoint in result["endpoints"]
+        ))
+        self.assertTrue(any(endpoint["url"] == "https://shop.example/graphql" for endpoint in result["endpoints"]))
 
     def test_off_origin_redirect_and_sitemap_entities_are_rejected(self):
         home = "http://app.example/"
@@ -295,6 +331,24 @@ class ExternalDastTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    @patch("srfc.lab.api")
+    def test_passive_alerts_group_repeated_urls_by_cookie(self, api):
+        api.return_value = {"alerts": [
+            {"pluginId": "10011", "alert": "Cookie Without Secure Flag", "param": "sessionid",
+             "risk": "Low", "confidence": "Medium", "url": "https://app.example/one"},
+            {"pluginId": "10011", "alert": "Cookie Without Secure Flag", "param": "sessionid",
+             "risk": "Low", "confidence": "Medium", "url": "https://app.example/two"},
+        ]}
+        alerts, omitted = collect_alerts(
+            "container", "key", {}, allow_other=True, target="https://app.example/"
+        )
+        self.assertEqual(omitted, 0)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["occurrences"], 2)
+        self.assertEqual(alerts[0]["affected_urls"], [
+            "https://app.example/one", "https://app.example/two",
+        ])
+
     def test_lab_report_does_not_promote_scanner_alerts(self):
         alert = sanitized_alert({
             "pluginId": "40018", "confidence": "Confirmed", "risk": "High",
@@ -329,5 +383,6 @@ class ReportTests(unittest.TestCase):
         html = render_html(report)
         self.assertIn("Unverified scanner alert", html)
         self.assertIn("Isolated local lab", html)
-        self.assertIn("SUGGESTED REMEDIATION", html)
+        self.assertIn("ACTION / REMEDIATION", html)
+        self.assertIn("Suggested fix", html)
         self.assertNotIn("OR 1=1", html)
