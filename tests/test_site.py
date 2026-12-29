@@ -2,14 +2,39 @@ import ipaddress
 import json
 import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from scripts.build_site import demo_report
 from srfc.report import save_reports
 
 
 class SiteTests(unittest.TestCase):
+    def test_local_navigation_and_iframes_do_not_depend_on_directory_index_resolution(self):
+        class Links(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.paths = []
+
+            def handle_starttag(self, tag, attrs):
+                for key, value in attrs:
+                    if key in {"href", "src"}:
+                        url = urlsplit(value)
+                        if not url.scheme and not url.netloc and url.path:
+                            self.paths.append(url.path)
+
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        for page in ["index.html", "guide.html"]:
+            links = Links()
+            links.feed((docs / page).read_text())
+            for path in links.paths:
+                with self.subTest(page=page, path=path):
+                    self.assertTrue(Path(path).suffix, "Local previews require an explicit file")
+                    if path != "demo/index.html":
+                        self.assertTrue((docs / path).is_file())
+
     @patch("socket.socket", side_effect=AssertionError("Site build must be offline"))
     @patch("socket.getaddrinfo", side_effect=AssertionError("Site build must not resolve targets"))
     def test_public_demo_build_is_offline_and_contains_only_example_assets(self, resolve, connect):
