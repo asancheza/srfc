@@ -13,6 +13,19 @@ from .nmap import enrich_services, find_nmap
 from .report import export_reports, merge_reports, save_reports
 from .web import enrich_web, normalize_url
 
+RECON_LABELS = (
+    "api", "app", "admin", "auth", "beta", "blog", "cdn", "cloud", "dashboard",
+    "dev", "docs", "download", "edge", "git", "gitlab", "graphql", "help", "id",
+    "identity", "iam", "images", "internal", "m", "mail", "manage", "mcp", "mobile",
+    "monitor", "oauth", "openapi", "portal", "preview", "prod", "production",
+    "sandbox", "search", "sftp", "shop", "smtp", "staging", "status", "support",
+    "test", "web", "webhooks", "www",
+)
+RECON_PORTS = (
+    "21,22,25,53,80,110,111,143,443,465,587,993,995,1433,1521,2049,2375,3000,"
+    "3306,3389,5000,5432,5672,6379,8000,8080,8443,9000,9090,9200"
+)
+
 
 def parse_ports(value: str) -> list[int]:
     ports = set()
@@ -45,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nmap", action="store_true", help="Use optional Nmap version-light identification on authorized TCP endpoints found open")
     parser.add_argument("--nmap-timeout", type=float, default=60, help="Nmap host timeout per batch, 1-600 seconds (default: 60; process grace: 5)")
     parser.add_argument("--include-discovered", action="store_true", help="Explicitly authorize active checks of discovered subdomains too")
+    parser.add_argument(
+        "--recon-wide", action="store_true",
+        help="Use built-in DNS label discovery and a bounded common-port profile (requires --active --authorized)",
+    )
     parser.add_argument("--ports", type=parse_ports, default=parse_ports("80,443"), help="TCP ports/ranges (default: 80,443)")
     parser.add_argument("--tls-ports", type=parse_ports, default=parse_ports("443,8443"), help="Ports to inspect as HTTPS (default: 443,8443)")
     parser.add_argument("--no-ct", action="store_true", help="Do not query crt.sh for public certificate names")
@@ -101,6 +118,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--active requires --authorized: scan only assets you own or may assess")
     if args.include_discovered and not args.active:
         parser.error("--include-discovered requires --active")
+    if args.recon_wide and not args.active:
+        parser.error("--recon-wide requires --active --authorized")
+    if args.recon_wide and args.wordlist:
+        parser.error("--recon-wide cannot be combined with --wordlist; it already supplies a built-in profile")
     if args.nmap and not args.active:
         parser.error("--nmap requires --active --authorized")
     if args.web and not args.active:
@@ -127,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
                         for seed in seeds]
         if not len(seeds) <= args.max_hosts <= 10000:
             parser.error("--max-hosts must cover all seed targets and be at most 10000")
-        labels = []
+        labels = list(RECON_LABELS) if args.recon_wide else []
         if args.wordlist:
             labels = list(dict.fromkeys(
                 line.split("#", 1)[0].strip()
@@ -141,6 +162,10 @@ def main(argv: list[str] | None = None) -> int:
                 for seed in seeds:
                     if not is_ip(seed):
                         normalize_host(f"{label}.{seed}")
+        if args.recon_wide:
+            args.include_discovered = True
+            args.ports = parse_ports(RECON_PORTS)
+            args.tls_ports = parse_ports("443,465,993,995,8443")
         nmap_executable = find_nmap() if args.nmap else None
     except (ValueError, OSError, UnicodeError) as exc:
         parser.error(str(exc))

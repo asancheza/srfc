@@ -199,6 +199,8 @@ class WebDiscoveryTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main(["example.com", "--web"])
         with self.assertRaises(SystemExit):
+            main(["example.com", "--recon-wide"])
+        with self.assertRaises(SystemExit):
             main(["lab", "--profile", "sqli"])
 
 

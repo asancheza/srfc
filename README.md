@@ -16,6 +16,18 @@ comandos; la CLI se ejecuta localmente.
 Desde esta carpeta, sin instalar nada:
 
 ```sh
+
+Para descubrimiento autorizado ampliado:
+
+```sh
+python3 -m srfc your-domain.example --active --authorized \
+  --recon-wide --nmap --company -o report-wide
+```
+
+`--recon-wide` combina una lista incorporada de subdominios habituales con 30
+puertos TCP comunes, autoriza activos en los subdominios resueltos y mantiene
+Nmap acotado a endpoints abiertos. No sustituye un escaneo completo de puertos:
+usa una superficie representativa para reducir ruido y carga.sh
 python3 -m srfc --help
 python3 -m srfc --version
 python3 -m srfc tu-dominio.com -o informe

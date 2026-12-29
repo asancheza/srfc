@@ -279,14 +279,24 @@ def render_pdf_html(report: dict) -> str:
                 version = item.get("version")
                 products.append(product + (f" {version}" if version else ""))
             nmap = check.get("nmap") or {}
+            detected_service = nmap.get("service") if isinstance(nmap.get("service"), dict) else {}
+            detected_products = []
+            if detected_service.get("product"):
+                detected_products.append(
+                    detected_service["product"]
+                    + (f" {detected_service['version']}" if detected_service.get("version") else "")
+                )
+            products.extend(
+                item for item in detected_products if item not in products
+            )
             endpoint_rows.append([
                 f'<span class="mono">{escape(check.get("address", ""))}</span>',
                 escape(check.get("port", "")),
                 escape(check.get("state", "")),
                 escape(service.get("protocol") or "tcp"),
-                escape(", ".join(products) or nmap.get("service") or "No fingerprint"),
-                escape(nmap.get("method") or service.get("probe_method") or "native"),
-                escape(nmap.get("confidence") or "unverified"),
+                escape(", ".join(products) or detected_service.get("name") or "No fingerprint"),
+                escape(detected_service.get("method") or service.get("probe_method") or "native"),
+                escape(detected_service.get("conf") or "unverified"),
             ])
     source_rows = [
         [
