@@ -139,8 +139,13 @@ class LoginPage(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "a" and attrs.get("href") and len(self.links) < 200:
-            self.links.append(attrs["href"])
+        if tag == "a" and len(self.links) < 300:
+            ajax_template = attrs.get("data-ajax-load-template")
+            link = attrs.get("href")
+            if ajax_template:
+                self.links.append(ajax_template)
+            if link:
+                self.links.append(link)
         elif tag == "form" and len(self.forms) < 20:
             method = attrs.get("method", "get").upper()
             self.form = {"action": attrs.get("action", ""), "method": method if method in {"GET", "POST"} else "OTHER",
@@ -168,7 +173,7 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                    (urllib.parse.urljoin(base, "llms-full.txt"), 0)])
     result = {"seed": safe_url(seed), "pages": [], "logins": [], "external_auth": [],
               "external_links": [], "http_errors": [], "referenced_urls": [],
-              "errors": [], "requests": 0, "limited": False}
+              "errors": [], "requests": 0, "limited": False, "_candidate_urls": []}
     visited = set()
     deadline = time.monotonic() + seconds
 
@@ -180,8 +185,11 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
         if candidate not in result["external_links"] and len(result["external_links"]) < 100:
             result["external_links"].append(candidate)
 
-    def enqueue(raw, current, level):
+    def enqueue(raw, current, level, priority=False):
         try:
+            raw_parts = urllib.parse.urlsplit(raw.strip())
+            if raw_parts.scheme and raw_parts.scheme.lower() not in {"http", "https"}:
+                return
             url = normalize_url(urllib.parse.urljoin(current, raw))
             linked_origin = origin(url)
             if linked_origin not in allowed:
@@ -192,13 +200,18 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                     if candidate not in result["external_auth"] and len(result["external_auth"]) < 100:
                         result["external_auth"].append(candidate)
                 return
+            if url not in result["_candidate_urls"] and len(result["_candidate_urls"]) < 10000:
+                result["_candidate_urls"].append(url)
             parts = urllib.parse.urlsplit(url)
             keys = urllib.parse.parse_qs(parts.query, max_num_fields=100)
             if SENSITIVE_ROUTE.search(urllib.parse.unquote(parts.path)) or any(SENSITIVE_QUERY.search(k) for k in keys):
                 return
             if level <= depth and url not in visited:
                 if len(queue) < max_pages * 4:
-                    queue.append((url, level))
+                    if priority:
+                        queue.appendleft((url, level))
+                    else:
+                        queue.append((url, level))
                 else:
                     result["limited"] = True
         except ValueError:
@@ -252,7 +265,12 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                     raise ValueError("Sitemap entities and DTDs are forbidden")
                 for element in ET.fromstring(body).iter():
                     if element.tag.rsplit("}", 1)[-1] == "loc" and element.text:
-                        enqueue(element.text, url, level + 1)
+                        linked = normalize_url(urllib.parse.urljoin(url, element.text.strip()))
+                        if origin(linked) in allowed:
+                            safe = safe_url(linked)
+                            if safe not in result["referenced_urls"] and len(result["referenced_urls"]) < 2000:
+                                result["referenced_urls"].append(safe)
+                            enqueue(linked, url, level + 1, priority=urllib.parse.urlsplit(linked).path.endswith(".xml"))
             elif parts.path.endswith(("llms.txt", "llms-full.txt")) or (
                 metadata["content_type"].startswith("text/")
                 and parts.path.endswith(".txt")
@@ -287,16 +305,17 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
     return result
 
 
-def enrich_web(report: dict, urls: list[str], max_pages: int = 20) -> None:
+def enrich_web(report: dict, urls: list[str], max_pages: int = 20, seconds: int = 30) -> None:
     started = time.monotonic()
     sites = []
     requests = 0
     for url in urls:
-        remaining = 30 - (time.monotonic() - started)
+        remaining = seconds - (time.monotonic() - started)
         if requests >= max_pages or remaining <= 0:
             report["warnings"].append("Web discovery reached its global request/time budget")
             break
         site = discover_site(url, max_pages=max_pages - requests, seconds=remaining)
+        site.pop("_candidate_urls", None)
         sites.append(site)
         report["sources"].append({"type": "web_discovery", "domain": urllib.parse.urlsplit(url).hostname,
                                   "status": "partial" if site["errors"] or site["limited"] else "ok"})
@@ -304,7 +323,7 @@ def enrich_web(report: dict, urls: list[str], max_pages: int = 20) -> None:
         if site["errors"] or site["limited"]:
             report["warnings"].append(f"Web discovery incomplete for {site['seed']}")
     report["web"] = {"sites": sites, "requests": requests, "javascript": False}
-    report["scope"]["web_discovery"] = {"max_requests": max_pages, "seconds": 30, "depth": 2}
+    report["scope"]["web_discovery"] = {"max_requests": max_pages, "seconds": seconds, "depth": 2}
     report["limitations"].append(
         "Web discovery sends bounded GET requests within each exact origin, never submits forms, "
         "and does not execute JavaScript. SPA login forms can remain undiscovered. Bodies and input values are not exported."

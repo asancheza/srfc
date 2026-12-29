@@ -64,6 +64,42 @@ class WebDiscoveryTests(unittest.TestCase):
         self.assertNotIn("do-not-keep", exported)
         self.assertNotIn("hidden", exported.split("client_secret=")[-1])
 
+    def test_ajax_login_template_and_sitemap_index_are_prioritized(self):
+        home = "https://shop.example/"
+        pages = {
+            home: (
+                b'<a href="javascript:;" data-ajax-load-template="/template/login">Login</a>',
+                200, "text/html", None,
+            ),
+            "https://shop.example/robots.txt": (b"User-agent: *", 200, "text/plain", None),
+            "https://shop.example/sitemap.xml": (
+                b'<?xml version="1.0"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                b'<sitemap><loc>https://shop.example/products.xml</loc></sitemap></sitemapindex>',
+                200, "application/xml", None,
+            ),
+            "https://shop.example/llms.txt": (b"", 404, "text/plain", None),
+            "https://shop.example/llms-full.txt": (b"", 404, "text/plain", None),
+            "https://shop.example/products.xml": (
+                b'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                b'<url><loc>https://shop.example/product-one</loc></url>'
+                b'<url><loc>https://shop.example/product-two</loc></url></urlset>',
+                200, "application/xml", None,
+            ),
+            "https://shop.example/template/login": (
+                b'<form action="/session" method="post"><input type="email"><input type="password"></form>',
+                200, "text/html", None,
+            ),
+            "https://shop.example/product-one": (b"", 404, "text/html", None),
+            "https://shop.example/product-two": (b"", 404, "text/html", None),
+        }
+        seen, fetch = fetch_factory(pages)
+        result = discover_site(home, fetch=fetch, max_pages=8, seconds=5)
+        self.assertIn("https://shop.example/products.xml", result["referenced_urls"])
+        self.assertIn("https://shop.example/product-one", result["referenced_urls"])
+        self.assertIn("https://shop.example/product-two", result["referenced_urls"])
+        self.assertIn("https://shop.example/template/login", seen)
+        self.assertEqual(result["logins"][0]["action"], "https://shop.example/session")
+
     def test_off_origin_redirect_and_sitemap_entities_are_rejected(self):
         home = "http://app.example/"
         seen, fetch = fetch_factory({

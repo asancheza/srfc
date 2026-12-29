@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .report import save_reports
 from .core import resolve_host
-from .web import BODY_LIMIT, LoginPage, _read_public_url, normalize_url, origin, safe_url
+from .web import BODY_LIMIT, LoginPage, _read_public_url, discover_site, normalize_url, origin, safe_url
 
 
 ZAP_IMAGE = "ghcr.io/zaproxy/zaproxy:stable"
@@ -834,26 +834,48 @@ def run_external(target, addresses, max_requests, seconds, report):
         if not passive:
             report["warnings"].append("Passive scanners were not enabled; header and cookie checks may be missing")
 
-        body, page = _read_public_url(target, 8)
-        logins = []
-        if page["status"] == 200 and page["content_type"] in {"text/html", "application/xhtml+xml"}:
-            parser = LoginPage()
-            parser.feed(body.decode("utf-8", errors="replace"))
-            logins.extend({
-                "url": safe_url(target), "action": safe_url(form["action"]) if form.get("action") else "",
-                "method": form["method"], "submitted": False, "input_types": form["input_types"],
-            } for form in parser.forms if "password" in form["input_types"])
-        report["web"] = {
-            "sites": [{
-                "seed": safe_url(target), "pages": [{"url": safe_url(target), **page}],
-                "logins": logins, "external_auth": [], "errors": [], "requests": 1, "limited": False,
-                "note": "The scanner is restricted to the exact authorized origin. Payloads are not stored.",
-            }],
-            "javascript": True,
-            "requests": 1,
-        }
-        api(container, key, "core", "action", "accessUrl", url=target, followRedirects="false")
+        discovery_pages = min(40, max(20, max_requests // 8))
+        discovery_seconds = min(90, max(30, seconds // 3))
+        site = discover_site(target, max_pages=discovery_pages, seconds=discovery_seconds)
+        candidate_urls = site.pop("_candidate_urls", [])
+        site["note"] = "The scanner is restricted to the exact authorized origin. Payloads are not stored."
+        report["web"] = {"sites": [site], "javascript": True, "requests": site["requests"]}
         baseline_messages = zap_message_count(container, key, target)
+        api(container, key, "core", "action", "accessUrl", url=target, followRedirects="false")
+
+        def seed_rank(url):
+            parts = urllib.parse.urlsplit(url)
+            path = parts.path.lower()
+            score = 0
+            if parts.query:
+                score -= 100
+            for term in ("login", "signin", "register", "signup", "search", "checkout", "cart"):
+                if term in path:
+                    score -= 50
+            for term in ("template", "api", "account", "customer", "session"):
+                if term in path:
+                    score -= 30
+            if path.endswith((".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2")):
+                score += 1000
+            return (score, len(path), path)
+
+        seed_limit = min(60, max(1, max_requests // 5))
+        seed_urls = sorted(set(candidate_urls + [
+            form["action"] for form in site.get("logins", []) if form.get("action")
+        ]), key=seed_rank)[:seed_limit]
+        seeded = 0
+        for url in seed_urls:
+            try:
+                if origin(url) != origin(target):
+                    continue
+                api(
+                    container, key, "core", "action", "accessUrl",
+                    url=url, followRedirects="false",
+                )
+                seeded += 1
+            except RuntimeError:
+                report["warnings"].append(f"ZAP could not seed one same-origin URL ({seeded} seeded)")
+        dast["coverage"] = {"seeded_urls": seeded, "candidate_urls": len(candidate_urls)}
         started = time.monotonic()
         deadline = started + seconds
 
@@ -864,9 +886,10 @@ def run_external(target, addresses, max_requests, seconds, report):
             except (RuntimeError, ValueError, KeyError):
                 return time.monotonic() < deadline - 30
 
-        dast["coverage"] = discover(
+        discovered = discover(
             container, key, context, max_requests, deadline, report["warnings"], room=room, target=target
         )
+        dast["coverage"].update(discovered)
         scan_id = None
         if time.monotonic() < deadline:
             scan_id = api(

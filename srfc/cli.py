@@ -52,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--company-web", action="store_true", help="Also fetch up to five public HTTPS pages per seed for organization metadata and published role mailboxes")
     parser.add_argument("--web", action="store_true", help="Bounded same-origin login/link/form discovery; never submits forms")
     parser.add_argument("--web-url", action="append", default=[], help="Explicit HTTP(S) entry URL on a seed host (requires --web)")
+    parser.add_argument("--web-max-pages", type=int, default=20, help="Maximum web discovery GET requests (10-200, default: 20)")
+    parser.add_argument("--web-seconds", type=int, default=30, help="Total web discovery deadline (10-300 seconds, default: 30)")
     parser.add_argument("--wordlist", type=Path, help="Optional DNS labels, one per line; # comments supported")
     parser.add_argument("--max-hosts", type=int, default=100, help="Maximum hosts including seeds (default: 100)")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent workers, 1-32 (default: 8)")
@@ -80,6 +82,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--web requires --active --authorized")
     if args.web_url and not args.web:
         parser.error("--web-url requires --web")
+    if not args.web and (args.web_max_pages != 20 or args.web_seconds != 30):
+        parser.error("--web-max-pages and --web-seconds require --web")
+    if args.web and (not 10 <= args.web_max_pages <= 200 or not 10 <= args.web_seconds <= 300):
+        parser.error("--web-max-pages must be 10-200 and --web-seconds must be 10-300")
     if not 1 <= args.workers <= 32:
         parser.error("--workers must be between 1 and 32")
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120:
@@ -140,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.company or args.company_web:
             company_context(report, args.timeout, args.company_web, progress)
         if args.web:
-            enrich_web(report, list(dict.fromkeys(web_urls)))
+            enrich_web(report, list(dict.fromkeys(web_urls)), args.web_max_pages, args.web_seconds)
         save_reports(report, args.output)
     except KeyboardInterrupt:
         print("srfc: interrupted; no complete report produced", file=sys.stderr)

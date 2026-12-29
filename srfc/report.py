@@ -304,7 +304,9 @@ def render_html(report: dict) -> str:
         coverage_note = (
             f'<p class="detail-note">Discovery: spider {escape(str(coverage.get("spider", "n/a")))}, '
             f'browser {escape(str(coverage.get("ajax_spider", "n/a")))}, '
-            f'OpenAPI {escape(str(coverage.get("openapi", "n/a")))}. '
+            f'OpenAPI {escape(str(coverage.get("openapi", "n/a")))}, '
+            f'seeded {escape(str(coverage.get("seeded_urls", 0)))} prioritized URLs '
+            f'from {escape(str(coverage.get("candidate_urls", 0)))} candidates. '
             'Command execution and out-of-band callbacks were not enabled.</p>'
             if coverage else ""
         )
