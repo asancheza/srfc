@@ -72,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--web-url", action="append", default=[], help="Explicit HTTP(S) entry URL on a seed host (requires --web)")
     parser.add_argument("--web-max-pages", type=int, default=20, help="Maximum web discovery GET requests (10-200, default: 20)")
     parser.add_argument("--web-seconds", type=int, default=30, help="Total web discovery deadline (10-300 seconds, default: 30)")
+    parser.add_argument(
+        "--web-follow-links", action="store_true",
+        help="Also GET generic same-origin links discovered in HTML (requires explicit web authorization)",
+    )
     parser.add_argument("--wordlist", type=Path, help="Optional DNS labels, one per line; # comments supported")
     parser.add_argument("--max-hosts", type=int, default=100, help="Maximum hosts including seeds (default: 100)")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent workers, 1-32 (default: 8)")
@@ -88,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "zap":
         from .lab import zap_main
         return zap_main(argv[1:])
+    if argv and argv[0] == "verify":
+        from .lab import verify_main
+        return verify_main(argv[1:])
     if argv and argv[0] == "export":
         parser = argparse.ArgumentParser(
             prog="srfc export",
@@ -95,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         parser.add_argument("report", type=Path, help="Base srfc report.json")
         parser.add_argument("--dast", type=Path, help="Optional DAST report.json to merge")
+        parser.add_argument("--verify", type=Path, help="Optional manual verification report.json to merge")
         parser.add_argument("-o", "--output", type=Path, default=Path("srfc-export"))
         parser.add_argument("--no-pdf", action="store_true", help="Skip Chrome/Chromium PDF export")
         args = parser.parse_args(argv[1:])
@@ -102,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
             base = json.loads(args.report.read_text(encoding="utf-8"))
             if args.dast:
                 additions = json.loads(args.dast.read_text(encoding="utf-8"))
+                base = merge_reports(base, additions)
+            if args.verify:
+                additions = json.loads(args.verify.read_text(encoding="utf-8"))
                 base = merge_reports(base, additions)
             export_reports(base, args.output, include_pdf=not args.no_pdf)
         except (OSError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
@@ -130,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--web-url requires --web")
     if not args.web and (args.web_max_pages != 20 or args.web_seconds != 30):
         parser.error("--web-max-pages and --web-seconds require --web")
+    if args.web_follow_links and not args.web:
+        parser.error("--web-follow-links requires --web")
     if args.web and (not 10 <= args.web_max_pages <= 200 or not 10 <= args.web_seconds <= 300):
         parser.error("--web-max-pages must be 10-200 and --web-seconds must be 10-300")
     if not 1 <= args.workers <= 32:
@@ -196,7 +209,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.company or args.company_web:
             company_context(report, args.timeout, args.company_web, progress)
         if args.web:
-            enrich_web(report, list(dict.fromkeys(web_urls)), args.web_max_pages, args.web_seconds)
+            enrich_web(
+                report, list(dict.fromkeys(web_urls)), args.web_max_pages,
+                args.web_seconds, args.web_follow_links,
+            )
         save_reports(report, args.output)
     except KeyboardInterrupt:
         print("srfc: interrupted; no complete report produced", file=sys.stderr)

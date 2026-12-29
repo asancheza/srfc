@@ -144,6 +144,7 @@ class LoginPage(HTMLParser):
     def __init__(self):
         super().__init__()
         self.links = []
+        self.templates = []
         self.forms = []
         self.scripts = []
         self.inline_scripts = []
@@ -155,8 +156,8 @@ class LoginPage(HTMLParser):
         if tag == "a" and len(self.links) < 300:
             ajax_template = attrs.get("data-ajax-load-template")
             link = attrs.get("href")
-            if ajax_template:
-                self.links.append(ajax_template)
+            if ajax_template and len(self.templates) < 100:
+                self.templates.append(ajax_template)
             if link:
                 self.links.append(link)
         elif tag == "script":
@@ -219,7 +220,10 @@ def form_record(url, form, allowed):
     }
 
 
-def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, seconds=30) -> dict:
+def discover_site(
+    seed: str, *, fetch=read_public_url, max_pages=20, depth=2, seconds=30,
+    follow_links=False,
+) -> dict:
     seed = normalize_url(seed)
     allowed = {origin(seed)}
     base = urllib.parse.urlunsplit((*urllib.parse.urlsplit(seed)[:2], "/", "", ""))
@@ -262,7 +266,7 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
             keys = urllib.parse.parse_qs(parts.query, max_num_fields=100)
             if SENSITIVE_ROUTE.search(urllib.parse.unquote(parts.path)) or any(SENSITIVE_QUERY.search(k) for k in keys):
                 return
-            if level <= depth and url not in visited:
+            if level <= depth and url not in visited and (follow_links or priority):
                 if len(queue) < max_pages * 4:
                     if priority:
                         queue.appendleft((url, level))
@@ -299,7 +303,7 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                     destination_origin = origin(destination)
                     if any(same_web_site(allowed_origin, destination_origin) for allowed_origin in allowed):
                         allowed.add(destination_origin)
-                        enqueue(destination, url, level)
+                        enqueue(destination, url, level, priority=True)
                     elif is_auth_reference(destination):
                         result["external_auth"].append({
                             "url": safe_url(destination), "source": safe_url(url),
@@ -354,6 +358,8 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
                         enqueue(form["action"] or url, url, level + 1, priority=True)
                 for script in parser.scripts:
                     enqueue(script, url, level + 1, priority=True)
+                for template in parser.templates:
+                    enqueue(template, url, level + 1, priority=True)
                 for link in parser.links:
                     enqueue(link, url, level + 1)
                 for inline in parser.inline_scripts:
@@ -391,7 +397,10 @@ def discover_site(seed: str, *, fetch=read_public_url, max_pages=20, depth=2, se
     return result
 
 
-def enrich_web(report: dict, urls: list[str], max_pages: int = 20, seconds: int = 30) -> None:
+def enrich_web(
+    report: dict, urls: list[str], max_pages: int = 20, seconds: int = 30,
+    follow_links: bool = False,
+) -> None:
     started = time.monotonic()
     sites = []
     requests = 0
@@ -400,7 +409,10 @@ def enrich_web(report: dict, urls: list[str], max_pages: int = 20, seconds: int 
         if requests >= max_pages or remaining <= 0:
             report["warnings"].append("Web discovery reached its global request/time budget")
             break
-        site = discover_site(url, max_pages=max_pages - requests, seconds=remaining)
+        site = discover_site(
+            url, max_pages=max_pages - requests, seconds=remaining,
+            follow_links=follow_links,
+        )
         site.pop("_candidate_urls", None)
         sites.append(site)
         report["sources"].append({"type": "web_discovery", "domain": urllib.parse.urlsplit(url).hostname,
@@ -409,10 +421,14 @@ def enrich_web(report: dict, urls: list[str], max_pages: int = 20, seconds: int 
         if site["errors"] or site["limited"]:
             report["warnings"].append(f"Web discovery incomplete for {site['seed']}")
     report["web"] = {"sites": sites, "requests": requests, "javascript": True}
-    report["scope"]["web_discovery"] = {"max_requests": max_pages, "seconds": seconds, "depth": 2}
+    report["scope"]["web_discovery"] = {
+        "max_requests": max_pages, "seconds": seconds, "depth": 2,
+        "follow_generic_links": follow_links,
+    }
     report["limitations"].append(
         "Web discovery sends bounded GET requests within each exact origin, never submits forms, "
-        "and downloads but does not execute JavaScript. Same-origin JS may expose endpoints, but client-only workflows "
+        "and by default reads only seed, manifest, script and AJAX-template paths rather than arbitrary linked pages. "
+        "It downloads but does not execute JavaScript. Same-origin JS may expose endpoints, but client-only workflows "
         "can remain undiscovered. Bodies and input values are not exported."
     )
 

@@ -209,8 +209,8 @@ POST siguen clasificados como observaciones hasta disponer de una sesion y
 payloads autorizados; nunca se generan credenciales ni operaciones destructivas.
 `--web-max-pages` (10-200) y `--web-seconds` (10-300) ajustan el presupuesto.
 
-Para escanear el estado autenticado de una cuenta de prueba que ya exista, crea
-un JSON privado y limita sus permisos:
+Para verificar el estado autenticado de una cuenta de prueba que ya exista sin
+ejecutar ZAP recursivo, crea un JSON privado y limita sus permisos:
 
 ```json
 {
@@ -230,11 +230,12 @@ un JSON privado y limita sus permisos:
 
 ```sh
 chmod 600 auth-profile.json
-python3 -m srfc zap https://app.example/ --authorized \
-  --auth-file auth-profile.json -o informe-zap
+python3 -m srfc verify https://app.example/ --authorized \
+  --path /account --session-file auth-profile.json -o informe-verificacion
 ```
 
-La sesion se valida antes y despues del escaneo. Solo se permiten
+`verify` hace dos GET exactos por ruta, no sigue redirecciones y no envia
+formularios. La sesion se valida antes y despues. Solo se permiten
 `Authorization`, `Cookie`, cabeceras CSRF y `X-Srfc-Auth-*`; el informe guarda
 unicamente sus nombres. El fichero debe pertenecer al usuario local y no puede
 ser legible por grupo u otros. No se crean cuentas, no se envia login/registro,
@@ -246,7 +247,7 @@ superficie con un informe DAST y exporta HTML, JSON, CSV de IP y PDF:
 
 ```sh
 python3 -m srfc export superficie/report.json --dast dast/report.json \
-  -o informe-compartible
+  --verify verificacion/report.json -o informe-compartible
 ```
 
 La exportacion exige que ambos informes sean del mismo sitio. El PDF usa Chrome

@@ -54,7 +54,7 @@ def merge_reports(base: dict, additions: dict) -> dict:
     addition_hosts = {_public_host(host) for host in additions.get("scope", {}).get("seeds", [])}
     if base_hosts and addition_hosts and not base_hosts.intersection(addition_hosts):
         raise ValueError("Reports target different authorized sites")
-    for key in ("dast", "web"):
+    for key in ("dast", "web", "verification"):
         if additions.get(key):
             merged[key] = copy.deepcopy(additions[key])
     if additions.get("scope", {}).get("external_dast"):
@@ -361,6 +361,25 @@ def render_pdf_html(report: dict) -> str:
             f'{escape(autoremediation.get("reason") or "Manual review required.")}</p>'
             f'<div class="urls">{urls}</div></article>'
         )
+    verification = report.get("verification") or {}
+    verification_rows = []
+    for item in verification.get("observations", []):
+        classification = item.get("classification", {})
+        reproduced = []
+        if classification.get("csp_missing"):
+            reproduced.append("CSP missing and no meta policy")
+        if classification.get("report_only_without_enforcement"):
+            reproduced.append("CSP report-only without enforcement")
+        reproduced.extend(
+            f'Cookie {cookie.get("name")} lacks Secure'
+            for cookie in classification.get("cookies_without_secure", [])
+        )
+        verification_rows.append([
+            f'<span class="mono">{escape(item.get("url", ""))}</span>',
+            escape(item.get("samples", [{}])[0].get("status", "")),
+            escape("Stable" if classification.get("stable") else "Differed"),
+            escape(", ".join(reproduced) or "No reproduced configuration issue"),
+        ])
     limitations = report.get("limitations") or []
     warnings = report.get("warnings") or []
     sources_note = (
@@ -405,7 +424,15 @@ def render_pdf_html(report: dict) -> str:
         + _pdf_table(["Method", "Endpoint", "Kind"], endpoint_rows[:60])
         + _pdf_table(["URL", "Status", "Content type"], error_rows)
         + '</section>'
-        f'<section class="section page-section"><div class="section-head"><h2>Web and DAST findings</h2>'
+        + (
+            f'<section class="section page-section"><div class="section-head"><h2>Manual GET-only verification</h2>'
+            f'<span class="badge">{len(verification_rows)} paths</span></div>'
+            '<div class="note">Two independent GET samples per explicit path. No redirects, forms, POST bodies, or credentials are retained.</div>'
+            + _pdf_table(["URL", "Status", "Stability", "Reproduced observation"], verification_rows)
+            + '</section>'
+            if verification else ""
+        )
+        + f'<section class="section page-section"><div class="section-head"><h2>Web and DAST findings</h2>'
         f'<span class="badge">{len(alerts)} grouped findings</span></div>'
         f'<div class="note">Repeated passive findings are grouped by rule and parameter. Active findings remain separated by endpoint.</div>'
         + "".join(finding_html)
@@ -810,6 +837,44 @@ def render_html(report: dict) -> str:
             '<details open><summary>Scope, external auth references, errors &amp; redacted evidence</summary>'
             f'<pre>{escape(json.dumps({"web": report.get("web"), "dast": dast}, indent=2))}</pre></details></div></section>'
         )
+    verification = report.get("verification")
+    verification_html = ""
+    if verification:
+        verification_rows = []
+        for observation in verification.get("observations", []):
+            classification = observation.get("classification", {})
+            findings = []
+            if classification.get("csp_missing"):
+                findings.append("CSP missing and no meta policy")
+            if classification.get("report_only_without_enforcement"):
+                findings.append("CSP is report-only without enforcement")
+            findings.extend(
+                f'Cookie {cookie["name"]} lacks Secure'
+                for cookie in classification.get("cookies_without_secure", [])
+            )
+            verification_rows.append(
+                '<tr>'
+                f'<td class="mono">{escape(observation["url"])}</td>'
+                f'<td>{escape(observation["samples"][0].get("status", ""))}</td>'
+                f'<td>{escape("Stable" if classification.get("stable") else "Differed")}</td>'
+                f'<td>{escape(", ".join(findings) or "No reproduced configuration issue")}</td>'
+                '</tr>'
+            )
+        auth = verification.get("authentication") or {}
+        verification_html = (
+            '<section id="verification" class="info-panel"><div class="panel-heading">'
+            '<h2>Manual verification</h2><span class="subtle">GET-ONLY / REDACTED</span></div>'
+            '<p class="panel-note">Two independent GET samples per explicit path, no redirects, no form submission, '
+            'no JavaScript, and no request bodies. Cookie values and response bodies are not retained.</p>'
+            f'<p class="detail-note">Authentication: {escape("validated test session" if auth.get("enabled") else "anonymous")}. '
+            f'Headers retained only as names: {escape(", ".join(auth.get("headers", [])) or "none")}.</p>'
+            '<div class="table-wrap"><table><thead><tr><th>URL</th><th>STATUS</th><th>STABILITY</th><th>REPRODUCED OBSERVATION</th>'
+            '</tr></thead><tbody>'
+            + ("".join(verification_rows) or '<tr><td colspan="4">No verification observations.</td></tr>')
+            + '</tbody></table></div>'
+            f'<details><summary>Redacted sample evidence</summary><pre>{escape(json.dumps(verification, indent=2))}</pre></details>'
+            '</section>'
+        )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -828,6 +893,7 @@ def render_html(report: dict) -> str:
         '<a class="nav-item" href="#dns-records"><span class="nav-icon">@</span>DNS records</a>'
         + ('<a class="nav-item" href="#company"><span class="nav-icon">C</span>Organization &amp; contacts</a>' if company else "")
         + ('<a class="nav-item" href="#web"><span class="nav-icon">W</span>Web &amp; DAST</a>' if web_html else "")
+        + ('<a class="nav-item" href="#verification"><span class="nav-icon">V</span>Manual verification</a>' if verification_html else "")
         +
         '<a class="nav-item" href="#sources"><span class="nav-icon">~</span>Discovery sources</a>'
         '<a class="nav-item" href="#scope"><span class="nav-icon">+</span>Scope &amp; limits</a>'
@@ -896,6 +962,7 @@ def render_html(report: dict) -> str:
         + '</tbody></table></div></section>'
         + company_html
         + web_html
+        + verification_html
         +
         '<div class="lower-grid"><section class="info-panel" id="sources">'
         '<div class="panel-heading"><h2>Discovery sources</h2><span class="subtle">PROVENANCE</span></div>'

@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import stat
+import hashlib
 import subprocess
 import sys
 import time
@@ -298,9 +299,7 @@ def scope_regex(url):
     return re.escape(target_origin(url)) + r".*"
 
 
-def configure_zap(
-    container, key, rules, broad, seconds, target=LAB_URL, guarded=True, auth=None,
-):
+def configure_zap(container, key, rules, broad, seconds, target=LAB_URL, guarded=True):
     def action(component, operation, **params):
         return api(container, key, component, "action", operation, **params)
 
@@ -375,18 +374,6 @@ def configure_zap(
             passive = True
         except RuntimeError:
             passive = False
-    if auth:
-        for index, (name, value) in enumerate(auth["headers"].items(), start=1):
-            action(
-                "replacer", "addRule",
-                description=f"srfc-auth-{index}",
-                enabled="true",
-                matchType="REQ_HEADER",
-                matchRegex="false",
-                matchString=name,
-                replacement=value,
-                url=scope_regex(target),
-            )
     return context, {rule_id: rules[rule_id] for rule_id in selected}, passive
 
 
@@ -887,6 +874,152 @@ def validate_auth_profile(profile, addresses):
     raise RuntimeError("Authenticated session validation failed: " + ", ".join(errors[:3]))
 
 
+def verify_cookie_attributes(value):
+    pieces = [part.strip() for part in value.split(";") if part.strip()]
+    if not pieces or "=" not in pieces[0]:
+        return None
+    name, _ = pieces[0].split("=", 1)
+    if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}", name):
+        return None
+    attrs = {}
+    for piece in pieces[1:]:
+        key, separator, item = piece.partition("=")
+        attrs[key.lower()] = item if separator else True
+    expires = attrs.get("expires")
+    max_age = attrs.get("max-age")
+    deleted = (max_age == "0") or (isinstance(expires, str) and expires.lower().startswith("thu, 01 jan 1970"))
+    return {
+        "name": name,
+        "secure": "secure" in attrs,
+        "http_only": "httponly" in attrs,
+        "same_site": str(attrs.get("samesite", "")).title() or "None stated",
+        "path": str(attrs.get("path", "/"))[:256],
+        "domain": str(attrs.get("domain", ""))[:256],
+        "deleted": deleted,
+    }
+
+
+def verify_exact_path(target, raw_path):
+    if not isinstance(raw_path, str) or not raw_path.startswith("/"):
+        raise ValueError("Verification paths must be absolute paths beginning with /")
+    parts = urllib.parse.urlsplit(raw_path)
+    if parts.scheme or parts.netloc or parts.query or parts.fragment or "//" in raw_path:
+        raise ValueError("Verification paths cannot contain origin, query, fragment, or repeated slash")
+    path = normalize_url(urllib.parse.urljoin(target, raw_path))
+    if origin(path) != origin(target):
+        raise ValueError("Verification path must use the exact target origin")
+    if FORBIDDEN_AUTH_PATH.search(parts.path):
+        raise ValueError("Verification refuses state-changing or sensitive routes")
+    return path
+
+
+def verify_get(url, addresses, auth_headers=None):
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    connection_type = PinnedHTTPSConnection if parts.scheme == "https" else PinnedHTTPConnection
+    errors = []
+    for address in addresses:
+        connection = connection_type(parts.hostname, address, port, 5)
+        try:
+            headers = {
+                **(auth_headers or {}), "Accept": "text/html,application/json;q=0.9,*/*;q=0.1",
+                "Accept-Encoding": "identity", "User-Agent": "srfc/verify",
+            }
+            connection.request(
+                "GET", urllib.parse.urlunsplit(("", "", parts.path or "/", "", "")), headers=headers
+            )
+            response = connection.getresponse()
+            body = response.read(64 * 1024 + 1)
+            truncated = len(body) > 64 * 1024
+            body = body[:64 * 1024]
+            response_headers = response.getheaders()
+            location = response.getheader("Location")
+            return {
+                "status": response.status,
+                "content_type": response.getheader("Content-Type", "").split(";", 1)[0].lower(),
+                "location": safe_url(urllib.parse.urljoin(url, location)) if location else None,
+                "headers": response_headers,
+                "body_sha256": hashlib.sha256(body).hexdigest(),
+                "body_truncated": truncated,
+                "body": body,
+            }
+        except (OSError, ValueError) as exc:
+            errors.append(type(exc).__name__)
+        finally:
+            connection.close()
+    raise RuntimeError("Verification GET failed: " + ", ".join(errors))
+
+
+def verify_target(target, addresses, paths, auth=None):
+    observations = []
+    auth_headers = auth["headers"] if auth else None
+    for raw_path in paths:
+        url = verify_exact_path(target, raw_path)
+        samples = []
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1)
+            sample = verify_get(url, addresses, auth_headers)
+            response_headers = sample.pop("headers")
+            body = sample.pop("body")
+            values = {}
+            cookies = []
+            for name, value in response_headers:
+                lowered = name.lower()
+                if lowered in {"content-security-policy", "content-security-policy-report-only"}:
+                    values.setdefault(lowered, []).append(value)
+                if lowered == "set-cookie":
+                    parsed = verify_cookie_attributes(value)
+                    if parsed:
+                        cookies.append(parsed)
+            sample["csp_enforced"] = bool(values.get("content-security-policy"))
+            sample["csp_report_only"] = bool(values.get("content-security-policy-report-only"))
+            sample["meta_csp"] = bool(
+                re.search(
+                    rb"""<meta\b[^>]+http-equiv=["']Content-Security-Policy["']""",
+                    body, re.I,
+                )
+            )
+            sample["cookies"] = cookies
+            sample["redirected"] = 300 <= sample["status"] < 400
+            samples.append(sample)
+        html_samples = [
+            sample for sample in samples
+            if 200 <= sample["status"] < 300 and sample["content_type"] in {"text/html", "application/xhtml+xml"}
+        ]
+        missing_csp = len(html_samples) == 2 and not any(
+            sample["csp_enforced"] or sample["meta_csp"] for sample in html_samples
+        )
+        cookie_findings = {}
+        for sample in samples:
+            for cookie in sample["cookies"]:
+                if cookie["deleted"]:
+                    continue
+                existing = cookie_findings.setdefault(cookie["name"], {
+                    **cookie, "samples": 0,
+                })
+                existing["samples"] += 1
+        insecure_cookies = [
+            cookie for cookie in cookie_findings.values()
+            if cookie["samples"] == 2 and not cookie["secure"]
+        ]
+        observations.append({
+            "url": safe_url(url),
+            "samples": samples,
+            "classification": {
+                "csp_missing": missing_csp,
+                "report_only_without_enforcement": (
+                    len(html_samples) == 2
+                    and all(not sample["csp_enforced"] and sample["csp_report_only"] for sample in html_samples)
+                    and not any(sample["meta_csp"] for sample in html_samples)
+                ),
+                "cookies_without_secure": insecure_cookies,
+                "stable": all(sample["status"] == samples[0]["status"] for sample in samples),
+            },
+        })
+    return observations
+
+
 def same_authorized_site(source, destination):
     source_parts = urllib.parse.urlsplit(source)
     destination_parts = urllib.parse.urlsplit(destination)
@@ -944,7 +1077,7 @@ def target_addresses(target):
     return asset["addresses"]
 
 
-def run_external(target, addresses, max_requests, seconds, report, auth=None):
+def run_external(target, addresses, max_requests, seconds, report):
     prefix = "srfc-zap-" + secrets.token_hex(5)
     container = None
     key = secrets.token_urlsafe(32)
@@ -983,18 +1116,11 @@ def run_external(target, addresses, max_requests, seconds, report, auth=None):
                     raise RuntimeError("ZAP did not become ready within 150 seconds")
                 time.sleep(2)
         context, selected_rules, passive = configure_zap(
-            container, key, rules, True, seconds, target=target, guarded=False, auth=auth
+            container, key, rules, True, seconds, target=target, guarded=False
         )
         dast["engine"] = {
             "name": "OWASP ZAP", "version": version, "rules": selected_rules, "passive": passive,
-            "authentication": bool(auth),
         }
-        if auth:
-            dast["authentication"] = {
-                "enabled": True, "profile": auth["name"],
-                "headers": sorted(auth["headers"]), "validated": True,
-                "credentials_in_report": False,
-            }
         if not passive:
             report["warnings"].append("Passive scanners were not enabled; header and cookie checks may be missing")
 
@@ -1091,13 +1217,6 @@ def run_external(target, addresses, max_requests, seconds, report, auth=None):
         except (RuntimeError, ValueError, KeyError):
             dast["requests"] = None
             report["warnings"].append("The scanner could not report its final request count")
-        if auth:
-            try:
-                validate_auth_profile(auth, addresses)
-                dast["authentication"]["validated_after_scan"] = True
-            except RuntimeError as exc:
-                dast["authentication"]["validated_after_scan"] = False
-                report["warnings"].append(str(exc))
         dast["seconds"] = round(time.monotonic() - started, 2)
         if dast["status"] != "completed":
             report["warnings"].append("DAST stopped at its budget; coverage is incomplete")
@@ -1121,10 +1240,6 @@ def zap_main(argv=None):
     parser.add_argument("--profile", choices=["broad"], default="broad")
     parser.add_argument("--max-requests", type=int, default=300)
     parser.add_argument("--seconds", type=int, default=180)
-    parser.add_argument(
-        "--auth-file", type=Path,
-        help="Private JSON profile for an existing test-account session (mode 0600 or stricter)",
-    )
     parser.add_argument("-o", "--output", type=Path, default=Path("srfc-zap-report"))
     args = parser.parse_args(argv)
     if not args.authorized:
@@ -1138,9 +1253,6 @@ def zap_main(argv=None):
         requested_target = target
         target, redirect_chain = canonical_redirect_target(target)
         addresses = target_addresses(target)
-        auth = load_auth_profile(args.auth_file, target) if args.auth_file else None
-        if auth:
-            validate_auth_profile(auth, addresses)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -1151,7 +1263,6 @@ def zap_main(argv=None):
             "seeds": [host], "active": True, "dast_target": safe_url(target), "external_dast": True,
             "requested_dast_target": safe_url(requested_target),
             "redirect_chain": [safe_url(url) for url in redirect_chain],
-            "authenticated": bool(auth),
         },
         "summary": {"candidates": 0, "hosts_with_public_addresses": 0, "open_tcp_endpoints": 0,
                     "tcp_endpoints_checked": 0, "deferred_hosts": 0},
@@ -1159,12 +1270,7 @@ def zap_main(argv=None):
         "warnings": [], "limitations": [
             "DAST is restricted to the exact effective origin, including a same-host HTTPS or www alias redirect.",
             "The public target must resolve only to globally routable addresses.",
-            (
-                "Authenticated mode uses an existing non-production test account supplied locally; "
-                "credential values are excluded from reports."
-                if auth else
-                "No authenticated account is configured; anonymous coverage does not establish authenticated safety."
-            ),
+            "No authenticated account is configured; anonymous coverage does not establish authenticated safety.",
             "Command execution, out-of-band callbacks, exploit confirmation and automatic form submission are not enabled.",
             "Authenticated workflows, anti-automation controls and client-only business logic may not be covered.",
             "Scanner alerts require independent validation; absence of alerts does not establish safety.",
@@ -1177,7 +1283,7 @@ def zap_main(argv=None):
     }
     code = 0
     try:
-        run_external(target, addresses, args.max_requests, args.seconds, report, auth=auth)
+        run_external(target, addresses, args.max_requests, args.seconds, report)
     except KeyboardInterrupt:
         report["warnings"].append("External DAST interrupted")
         report["dast"]["status"] = "interrupted"
@@ -1192,6 +1298,89 @@ def zap_main(argv=None):
     save_reports(report, args.output)
     print(f"HTML: {args.output / 'report.html'}")
     print(f"DAST: {report['dast']['status']}; {len(report['dast']['alerts'])} unverified scanner alert(s)")
+    for warning in report["warnings"]:
+        print(f"warning: {warning}", file=sys.stderr)
+    return code or (2 if report["warnings"] else 0)
+
+
+def verify_main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="srfc verify",
+        description="Safe GET-only verification of explicit authorized paths.",
+    )
+    parser.add_argument("url", help="Exact public HTTP(S) origin")
+    parser.add_argument("--authorized", action="store_true", help="Confirm permission to verify the exact origin")
+    parser.add_argument("--path", action="append", required=True, help="Absolute path to verify; repeat up to 5")
+    parser.add_argument(
+        "--session-file", type=Path,
+        help="Private 0600 JSON profile for an existing non-production test account",
+    )
+    parser.add_argument("-o", "--output", type=Path, default=Path("srfc-verify-report"))
+    args = parser.parse_args(argv)
+    if not args.authorized:
+        parser.error("--authorized is required; verify only an origin you own or may assess")
+    if not 1 <= len(args.path) <= 5:
+        parser.error("--path may be specified 1-5 times")
+    try:
+        target = external_target(args.url)
+        addresses = target_addresses(target)
+        paths = [verify_exact_path(target, item) for item in args.path]
+        auth = load_auth_profile(args.session_file, target) if args.session_file else None
+        if auth:
+            validate_auth_profile(auth, addresses)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+    timestamp = datetime.now(timezone.utc).isoformat()
+    report = {
+        "schema_version": 1, "started_at": timestamp, "finished_at": timestamp,
+        "scope": {
+            "seeds": [urllib.parse.urlsplit(target).hostname],
+            "active": True, "verification": True, "verify_target": safe_url(target),
+            "paths": [safe_url(path) for path in paths],
+            "authenticated": bool(auth),
+        },
+        "summary": {"candidates": 0, "hosts_with_public_addresses": 1, "open_tcp_endpoints": 0,
+                    "tcp_endpoints_checked": 0, "deferred_hosts": 0},
+        "assets": [], "ip_inventory": [], "dns_records": [], "deferred_candidates": [], "sources": [],
+        "warnings": [], "limitations": [
+            "Safe manual verification uses at most two GET requests per explicit path; redirects are not followed.",
+            "No POST, query string, JavaScript, form submission, credential entry, or state-changing route is used.",
+            "Cookie values and response bodies are not retained; only names, attributes and response hashes are recorded.",
+            "A stable missing header or insecure cookie is an observation, not a complete exploit or business impact assessment.",
+        ],
+        "verification": {
+            "status": "not_started", "observations": [],
+            "authentication": {
+                "enabled": bool(auth),
+                "profile": auth["name"] if auth else None,
+                "headers": sorted(auth["headers"]) if auth else [],
+                "validated": bool(auth),
+                "credentials_in_report": False,
+            },
+        },
+    }
+    code = 0
+    try:
+        report["verification"]["observations"] = verify_target(target, addresses, args.path, auth)
+        report["verification"]["status"] = "completed"
+        if auth:
+            validate_auth_profile(auth, addresses)
+            report["verification"]["authentication"]["validated_after_scan"] = True
+    except KeyboardInterrupt:
+        report["warnings"].append("Verification interrupted")
+        report["verification"]["status"] = "interrupted"
+        code = 130
+    except (OSError, ValueError, RuntimeError) as exc:
+        report["warnings"].append(str(exc))
+        report["verification"]["status"] = "failed"
+        if auth:
+            report["verification"]["authentication"]["validated_after_scan"] = False
+        code = 1
+    report["finished_at"] = datetime.now(timezone.utc).isoformat()
+    save_reports(report, args.output)
+    print(f"HTML: {args.output / 'report.html'}")
+    print(f"JSON: {args.output / 'report.json'}")
+    print(f"Verify: {report['verification']['status']}")
     for warning in report["warnings"]:
         print(f"warning: {warning}", file=sys.stderr)
     return code or (2 if report["warnings"] else 0)

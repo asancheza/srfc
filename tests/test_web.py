@@ -10,7 +10,7 @@ from http.server import ThreadingHTTPServer
 from srfc.cli import main
 from srfc.lab import (
     canonical_redirect_target, collect_alerts, external_target, load_auth_profile,
-    sanitized_alert,
+    sanitized_alert, verify_cookie_attributes, verify_exact_path, verify_target,
 )
 from srfc.lab_guard import Budget, allowed_request, handler_for
 from srfc.report import render_html
@@ -254,6 +254,25 @@ class GuardTests(unittest.TestCase):
 
 
 class ExternalDastTests(unittest.TestCase):
+    def test_verify_cookie_only_keeps_attributes_and_not_value(self):
+        cookie = verify_cookie_attributes(
+            "sessionid=secret-value; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"
+        )
+        self.assertEqual(cookie, {
+            "name": "sessionid", "secure": False, "http_only": True,
+            "same_site": "Lax", "path": "/", "domain": "", "deleted": False,
+        })
+        self.assertNotIn("secret-value", json.dumps(cookie))
+
+    def test_verify_rejects_query_and_state_changing_paths(self):
+        self.assertEqual(
+            verify_exact_path("https://app.example/", "/account"),
+            "https://app.example/account",
+        )
+        for path in ("/search?q=test", "/checkout", "/logout", "https://evil.example/"):
+            with self.assertRaises(ValueError):
+                verify_exact_path("https://app.example/", path)
+
     def test_auth_profile_is_private_and_rejects_wrong_origin(self):
         from tempfile import TemporaryDirectory
 
@@ -376,6 +395,38 @@ class ExternalDastTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_verify_report_shows_reproduced_findings_without_secrets(self):
+        report = {
+            "schema_version": 1, "finished_at": "2026-01-01T00:00:00+00:00",
+            "scope": {
+                "seeds": ["app.example"], "active": True, "verification": True,
+                "paths": ["https://app.example/"],
+            },
+            "summary": {
+                "candidates": 0, "hosts_with_public_addresses": 1,
+                "open_tcp_endpoints": 0, "tcp_endpoints_checked": 0,
+            },
+            "assets": [], "warnings": [], "limitations": [], "sources": [],
+            "deferred_candidates": [], "ip_inventory": [], "dns_records": [],
+            "verification": {
+                "status": "completed",
+                "authentication": {"enabled": False, "headers": []},
+                "observations": [{
+                    "url": "https://app.example/",
+                    "samples": [{"status": 200}],
+                    "classification": {
+                        "stable": True, "csp_missing": True,
+                        "cookies_without_secure": [{"name": "sessionid"}],
+                    },
+                }],
+            },
+        }
+        html = render_html(report)
+        self.assertIn("Manual verification", html)
+        self.assertIn("CSP missing and no meta policy", html)
+        self.assertIn("Cookie sessionid lacks Secure", html)
+        self.assertNotIn("secret-value", html)
+
     @patch("srfc.lab.api")
     def test_passive_alerts_group_repeated_urls_by_cookie(self, api):
         api.return_value = {"alerts": [
