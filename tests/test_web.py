@@ -1,12 +1,17 @@
 import json
+import os
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 from srfc.cli import main
-from srfc.lab import canonical_redirect_target, collect_alerts, external_target, sanitized_alert
+from srfc.lab import (
+    canonical_redirect_target, collect_alerts, external_target, load_auth_profile,
+    sanitized_alert,
+)
 from srfc.lab_guard import Budget, allowed_request, handler_for
 from srfc.report import render_html
 from srfc.web import _read_public_url, discover_site, safe_url
@@ -247,6 +252,44 @@ class GuardTests(unittest.TestCase):
 
 
 class ExternalDastTests(unittest.TestCase):
+    def test_auth_profile_is_private_and_rejects_wrong_origin(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "auth.json"
+            path.write_text(json.dumps({
+                "name": "QA user", "environment": "test",
+                "headers": {"Cookie": "session=top-secret"},
+                "validation": {
+                    "url": "https://app.example/account", "status": 200,
+                    "body_contains": "Account", "body_not_contains": "Sign in",
+                },
+            }))
+            os.chmod(path, 0o600)
+            profile = load_auth_profile(path, "https://app.example/")
+            self.assertEqual(profile["headers"], {"Cookie": "session=top-secret"})
+            self.assertNotIn("Cookie", {
+                "profile": profile["name"], "headers": sorted(profile["headers"]),
+            })
+            with self.assertRaises(ValueError):
+                load_auth_profile(path, "https://other.example/")
+
+    def test_auth_profile_rejects_group_readable_credentials(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "auth.json"
+            path.write_text(json.dumps({
+                "environment": "test", "headers": {"Cookie": "x"},
+                "validation": {
+                    "url": "https://app.example/account", "status": 200,
+                    "body_contains": "Account",
+                },
+            }))
+            os.chmod(path, 0o644)
+            with self.assertRaises(ValueError):
+                load_auth_profile(path, "https://app.example/")
+
     def test_authorized_www_redirect_is_canonicalized(self):
         pages = {
             "https://plexicus.ai/": {"status": 301, "location": "https://www.plexicus.ai/"},

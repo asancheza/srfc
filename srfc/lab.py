@@ -1,9 +1,11 @@
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -12,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .report import save_reports
-from .core import resolve_host
+from .core import PinnedHTTPConnection, PinnedHTTPSConnection, resolve_host
 from .web import BODY_LIMIT, LoginPage, _read_public_url, discover_site, normalize_url, origin, safe_url
 
 
@@ -51,6 +53,10 @@ BROAD_RULES = {
     "90028": "Insecure HTTP method",
 }
 BROAD_CORE = {"6", "40012", "40018", "20019"}
+FORBIDDEN_AUTH_PATH = re.compile(
+    r"(?:^|/)(?:logout|signout|delete|remove|destroy|checkout|payment|purchase|"
+    r"unsubscribe|reset|recover|forgot|register|signup)(?:/|$)", re.I,
+)
 SPEC_URLS = (
     LAB_URL + "/api-docs/swagger.json",
     LAB_URL + "/swagger.json",
@@ -292,7 +298,9 @@ def scope_regex(url):
     return re.escape(target_origin(url)) + r".*"
 
 
-def configure_zap(container, key, rules, broad, seconds, target=LAB_URL, guarded=True):
+def configure_zap(
+    container, key, rules, broad, seconds, target=LAB_URL, guarded=True, auth=None,
+):
     def action(component, operation, **params):
         return api(container, key, component, "action", operation, **params)
 
@@ -320,6 +328,15 @@ def configure_zap(container, key, rules, broad, seconds, target=LAB_URL, guarded
         "context", "includeInContext", contextName="srfc-lab",
         regex=scope_regex(target) if broad else re.escape(target) + r"(?:\?[^#]*)?",
     )
+    try:
+        action(
+            "context", "excludeFromContext", contextName="srfc-lab",
+            regex=r"(?i)" + re.escape(target_origin(target))
+            + r"(?:logout|signout|delete|remove|destroy|checkout|payment|purchase|unsubscribe|"
+            r"reset|recover|forgot|register|signup)(?:[/?#]|$)",
+        )
+    except RuntimeError:
+        pass
     action("context", "setContextInScope", contextName="srfc-lab", booleanInScope="true")
     action(
         "ascan", "addScanPolicy", scanPolicyName="srfc-lab",
@@ -358,6 +375,18 @@ def configure_zap(container, key, rules, broad, seconds, target=LAB_URL, guarded
             passive = True
         except RuntimeError:
             passive = False
+    if auth:
+        for index, (name, value) in enumerate(auth["headers"].items(), start=1):
+            action(
+                "replacer", "addRule",
+                description=f"srfc-auth-{index}",
+                enabled="true",
+                matchType="REQ_HEADER",
+                matchRegex="false",
+                matchString=name,
+                replacement=value,
+                url=scope_regex(target),
+            )
     return context, {rule_id: rules[rule_id] for rule_id in selected}, passive
 
 
@@ -750,6 +779,114 @@ def external_target(value):
     return target
 
 
+def load_auth_profile(path, target):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Authentication profile must be a regular, non-symlink file")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        raise ValueError("Authentication profile permissions must be 0600 or stricter")
+    raw = path.read_bytes()
+    if len(raw) > 16384:
+        raise ValueError("Authentication profile exceeds 16 KiB")
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Authentication profile is not valid UTF-8 JSON") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Authentication profile must be a JSON object")
+    if data.get("environment") != "test":
+        raise ValueError("Authentication profile must declare environment: test")
+    headers = data.get("headers")
+    if not isinstance(headers, dict) or not 1 <= len(headers) <= 8:
+        raise ValueError("Authentication profile needs 1-8 request headers")
+    allowed = {"authorization", "cookie", "x-csrf-token", "x-xsrf-token", "x-requested-with"}
+    cleaned = {}
+    for name, value in headers.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise ValueError("Authentication header names and values must be strings")
+        canonical = "-".join(part.capitalize() for part in name.strip().split("-"))
+        lowered = canonical.lower()
+        if lowered not in allowed and not lowered.startswith("x-srfc-auth-"):
+            raise ValueError(f"Authentication header is not allowed: {canonical}")
+        if (
+            not value.strip()
+            or len(value) > 8192
+            or "\r" in value
+            or "\n" in value
+            or canonical.lower() in {"host", "content-length", "transfer-encoding"}
+        ):
+            raise ValueError(f"Invalid authentication header value: {canonical}")
+        cleaned[canonical] = value
+    validation = data.get("validation")
+    if not isinstance(validation, dict):
+        raise ValueError("Authentication profile requires a validation object")
+    validation_url = normalize_url(validation.get("url", ""))
+    if origin(validation_url) != origin(target):
+        raise ValueError("Authentication validation URL must use the exact target origin")
+    expected = validation.get("status")
+    if not isinstance(expected, int) or not 200 <= expected <= 399:
+        raise ValueError("Authentication validation status must be 200-399")
+    body_contains = validation.get("body_contains")
+    body_not_contains = validation.get("body_not_contains")
+    if not any(isinstance(item, str) and 0 < len(item) <= 256 for item in (body_contains, body_not_contains)):
+        raise ValueError("Authentication validation requires body_contains or body_not_contains")
+    name = data.get("name", "test account")
+    if not isinstance(name, str) or len(name) > 80:
+        raise ValueError("Authentication profile name is invalid")
+    return {
+        "name": name,
+        "headers": cleaned,
+        "validation": {
+            "url": validation_url, "status": expected,
+            "body_contains": body_contains if isinstance(body_contains, str) else "",
+            "body_not_contains": body_not_contains if isinstance(body_not_contains, str) else "",
+        },
+    }
+
+
+def validate_auth_profile(profile, addresses):
+    parts = urllib.parse.urlsplit(profile["validation"]["url"])
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    connection_type = PinnedHTTPSConnection if parts.scheme == "https" else PinnedHTTPConnection
+    errors = []
+    for address in addresses:
+        connection = connection_type(parts.hostname, address, port, 10)
+        try:
+            headers = {
+                **profile["headers"], "Accept-Encoding": "identity",
+                "User-Agent": "srfc/auth-validation",
+            }
+            path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            body = response.read(64 * 1024 + 1)
+            if len(body) > 64 * 1024:
+                errors.append("response too large")
+                continue
+            expected = profile["validation"]
+            text = body.decode("utf-8", errors="replace")
+            if response.status != expected["status"]:
+                errors.append(f"unexpected status {response.status}")
+                continue
+            if expected["body_contains"] and expected["body_contains"] not in text:
+                errors.append("expected authenticated marker not found")
+                continue
+            if expected["body_not_contains"] and expected["body_not_contains"] in text:
+                errors.append("unauthenticated marker is present")
+                continue
+            location = response.getheader("Location", "")
+            if 300 <= response.status < 400 and "login" in location.lower():
+                errors.append("redirected to login")
+                continue
+            return True
+        except (OSError, ValueError) as exc:
+            errors.append(type(exc).__name__)
+        finally:
+            connection.close()
+    raise RuntimeError("Authenticated session validation failed: " + ", ".join(errors[:3]))
+
+
 def same_authorized_site(source, destination):
     source_parts = urllib.parse.urlsplit(source)
     destination_parts = urllib.parse.urlsplit(destination)
@@ -807,7 +944,7 @@ def target_addresses(target):
     return asset["addresses"]
 
 
-def run_external(target, addresses, max_requests, seconds, report):
+def run_external(target, addresses, max_requests, seconds, report, auth=None):
     prefix = "srfc-zap-" + secrets.token_hex(5)
     container = None
     key = secrets.token_urlsafe(32)
@@ -846,11 +983,18 @@ def run_external(target, addresses, max_requests, seconds, report):
                     raise RuntimeError("ZAP did not become ready within 150 seconds")
                 time.sleep(2)
         context, selected_rules, passive = configure_zap(
-            container, key, rules, True, seconds, target=target, guarded=False
+            container, key, rules, True, seconds, target=target, guarded=False, auth=auth
         )
         dast["engine"] = {
             "name": "OWASP ZAP", "version": version, "rules": selected_rules, "passive": passive,
+            "authentication": bool(auth),
         }
+        if auth:
+            dast["authentication"] = {
+                "enabled": True, "profile": auth["name"],
+                "headers": sorted(auth["headers"]), "validated": True,
+                "credentials_in_report": False,
+            }
         if not passive:
             report["warnings"].append("Passive scanners were not enabled; header and cookie checks may be missing")
 
@@ -887,6 +1031,8 @@ def run_external(target, addresses, max_requests, seconds, report):
         for url in seed_urls:
             try:
                 if origin(url) != origin(target):
+                    continue
+                if FORBIDDEN_AUTH_PATH.search(urllib.parse.urlsplit(url).path):
                     continue
                 api(
                     container, key, "core", "action", "accessUrl",
@@ -945,6 +1091,13 @@ def run_external(target, addresses, max_requests, seconds, report):
         except (RuntimeError, ValueError, KeyError):
             dast["requests"] = None
             report["warnings"].append("The scanner could not report its final request count")
+        if auth:
+            try:
+                validate_auth_profile(auth, addresses)
+                dast["authentication"]["validated_after_scan"] = True
+            except RuntimeError as exc:
+                dast["authentication"]["validated_after_scan"] = False
+                report["warnings"].append(str(exc))
         dast["seconds"] = round(time.monotonic() - started, 2)
         if dast["status"] != "completed":
             report["warnings"].append("DAST stopped at its budget; coverage is incomplete")
@@ -968,6 +1121,10 @@ def zap_main(argv=None):
     parser.add_argument("--profile", choices=["broad"], default="broad")
     parser.add_argument("--max-requests", type=int, default=300)
     parser.add_argument("--seconds", type=int, default=180)
+    parser.add_argument(
+        "--auth-file", type=Path,
+        help="Private JSON profile for an existing test-account session (mode 0600 or stricter)",
+    )
     parser.add_argument("-o", "--output", type=Path, default=Path("srfc-zap-report"))
     args = parser.parse_args(argv)
     if not args.authorized:
@@ -981,6 +1138,9 @@ def zap_main(argv=None):
         requested_target = target
         target, redirect_chain = canonical_redirect_target(target)
         addresses = target_addresses(target)
+        auth = load_auth_profile(args.auth_file, target) if args.auth_file else None
+        if auth:
+            validate_auth_profile(auth, addresses)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -991,6 +1151,7 @@ def zap_main(argv=None):
             "seeds": [host], "active": True, "dast_target": safe_url(target), "external_dast": True,
             "requested_dast_target": safe_url(requested_target),
             "redirect_chain": [safe_url(url) for url in redirect_chain],
+            "authenticated": bool(auth),
         },
         "summary": {"candidates": 0, "hosts_with_public_addresses": 0, "open_tcp_endpoints": 0,
                     "tcp_endpoints_checked": 0, "deferred_hosts": 0},
@@ -998,7 +1159,13 @@ def zap_main(argv=None):
         "warnings": [], "limitations": [
             "DAST is restricted to the exact effective origin, including a same-host HTTPS or www alias redirect.",
             "The public target must resolve only to globally routable addresses.",
-            "Command execution, out-of-band callbacks, exploit confirmation and credential submission are not enabled.",
+            (
+                "Authenticated mode uses an existing non-production test account supplied locally; "
+                "credential values are excluded from reports."
+                if auth else
+                "No authenticated account is configured; anonymous coverage does not establish authenticated safety."
+            ),
+            "Command execution, out-of-band callbacks, exploit confirmation and automatic form submission are not enabled.",
             "Authenticated workflows, anti-automation controls and client-only business logic may not be covered.",
             "Scanner alerts require independent validation; absence of alerts does not establish safety.",
             "Raw bodies, credentials, cookies, payloads and query values are omitted from evidence.",
@@ -1010,7 +1177,7 @@ def zap_main(argv=None):
     }
     code = 0
     try:
-        run_external(target, addresses, args.max_requests, args.seconds, report)
+        run_external(target, addresses, args.max_requests, args.seconds, report, auth=auth)
     except KeyboardInterrupt:
         report["warnings"].append("External DAST interrupted")
         report["dast"]["status"] = "interrupted"

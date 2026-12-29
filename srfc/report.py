@@ -257,6 +257,7 @@ def render_pdf_html(report: dict) -> str:
         for record in query.get("records", [])
     ]
     asset_rows = []
+    endpoint_rows = []
     for asset in report.get("assets", []):
         checks = asset.get("checks", [])
         open_checks = sorted(
@@ -269,6 +270,24 @@ def render_pdf_html(report: dict) -> str:
             escape(", ".join(open_checks) or "None"),
             escape(", ".join(asset.get("sources", []))),
         ])
+        for check in checks:
+            service = check.get("service") or {}
+            software = service.get("software") or []
+            products = []
+            for item in software:
+                product = item.get("product") or "unknown"
+                version = item.get("version")
+                products.append(product + (f" {version}" if version else ""))
+            nmap = check.get("nmap") or {}
+            endpoint_rows.append([
+                f'<span class="mono">{escape(check.get("address", ""))}</span>',
+                escape(check.get("port", "")),
+                escape(check.get("state", "")),
+                escape(service.get("protocol") or "tcp"),
+                escape(", ".join(products) or nmap.get("service") or "No fingerprint"),
+                escape(nmap.get("method") or service.get("probe_method") or "native"),
+                escape(nmap.get("confidence") or "unverified"),
+            ])
     source_rows = [
         [
             escape(source.get("type", "source")),
@@ -358,6 +377,10 @@ def render_pdf_html(report: dict) -> str:
         f'<section class="section page-section"><div class="section-head"><h2>Assets and IP inventory</h2>'
         f'<span class="badge">{len(asset_rows)} assets · {len(ip_rows)} addresses</span></div>'
         + _pdf_table(["Host", "Addresses", "Open services", "Sources"], asset_rows)
+        + _pdf_table(
+            ["IP", "Port", "State", "Service", "Product / version", "Probe", "Confidence"],
+            endpoint_rows,
+        )
         + _pdf_table(["IP", "Hosts", "Routing / ASN", "Registration", "PTR", "Status"], ip_rows)
         + '</section>'
         f'<section class="section page-section"><div class="section-head"><h2>DNS and discovery sources</h2>'

@@ -197,6 +197,38 @@ POST siguen clasificados como observaciones hasta disponer de una sesion y
 payloads autorizados; nunca se generan credenciales ni operaciones destructivas.
 `--web-max-pages` (10-200) y `--web-seconds` (10-300) ajustan el presupuesto.
 
+Para escanear el estado autenticado de una cuenta de prueba que ya exista, crea
+un JSON privado y limita sus permisos:
+
+```json
+{
+  "name": "QA test account",
+  "environment": "test",
+  "headers": {
+    "Cookie": "session=<token-local>"
+  },
+  "validation": {
+    "url": "https://app.example/account",
+    "status": 200,
+    "body_contains": "Account",
+    "body_not_contains": "Sign in"
+  }
+}
+```
+
+```sh
+chmod 600 auth-profile.json
+python3 -m srfc zap https://app.example/ --authorized \
+  --auth-file auth-profile.json -o informe-zap
+```
+
+La sesion se valida antes y despues del escaneo. Solo se permiten
+`Authorization`, `Cookie`, cabeceras CSRF y `X-Srfc-Auth-*`; el informe guarda
+unicamente sus nombres. El fichero debe pertenecer al usuario local y no puede
+ser legible por grupo u otros. No se crean cuentas, no se envia login/registro,
+y rutas de logout, borrado, pago, checkout y recuperacion quedan fuera. Usa solo
+cuentas descartables y entornos de prueba.
+
 Para compartir un solo paquete tras una evaluacion, combina el inventario de
 superficie con un informe DAST y exporta HTML, JSON, CSV de IP y PDF:
 
