@@ -110,6 +110,275 @@ def export_pdf(html_path: Path, output_path: Path) -> None:
         raise RuntimeError("PDF export did not produce an output file")
 
 
+def _pdf_list(items):
+    return "".join(f"<li>{escape(item)}</li>" for item in items)
+
+
+def _pdf_table(headers, rows):
+    return (
+        '<table><thead><tr>'
+        + "".join(f"<th>{escape(header)}</th>" for header in headers)
+        + "</tr></thead><tbody>"
+        + (
+            "".join(
+                "<tr>" + "".join(f"<td>{value}</td>" for value in row) + "</tr>"
+                for row in rows
+            )
+            or f'<tr><td colspan="{len(headers)}" class="empty">No observations.</td></tr>'
+        )
+        + "</tbody></table>"
+    )
+
+
+def _group_pdf_alerts(report):
+    grouped = {}
+    active_rules = set((report.get("dast") or {}).get("engine", {}).get("rules", {}))
+    for item in (report.get("dast") or {}).get("alerts", []):
+        active = item.get("rule_id") in active_rules
+        identity = (
+            item.get("rule_id"),
+            item.get("parameter", ""),
+            item.get("request", {}).get("method") if active else "",
+            item.get("request", {}).get("url") if active else "",
+        )
+        if identity not in grouped:
+            grouped[identity] = {
+                **item,
+                "occurrences": item.get("occurrences", 1),
+                "affected_urls": list(item.get("affected_urls") or [item.get("request", {}).get("url", "")])[:12],
+            }
+        else:
+            grouped[identity]["occurrences"] += item.get("occurrences", 1)
+            for url in item.get("affected_urls") or [item.get("request", {}).get("url", "")]:
+                if len(grouped[identity]["affected_urls"]) < 12 and url not in grouped[identity]["affected_urls"]:
+                    grouped[identity]["affected_urls"].append(url)
+    return sorted(
+        grouped.values(),
+        key=lambda item: ({"High": 0, "Medium": 1, "Low": 2, "Informational": 3}.get(item.get("risk"), 4),
+                          item.get("name", "")),
+    )
+
+
+def render_pdf_html(report: dict) -> str:
+    scope = report.get("scope", {})
+    target = ", ".join(scope.get("seeds") or ["unknown"])
+    generated = report.get("finished_at", "")
+    summary = report.get("summary", {})
+    inventory = report.get("ip_inventory", build_ip_inventory(report))
+    dns_types = {number: name for name, number in DNS_TYPES.items()}
+    styles = """
+    @page { size: A4; margin: 13mm 12mm 15mm; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: #080d17; color: #e8edf7; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 9.2pt; line-height: 1.45; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    body { counter-reset: pages; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { margin: 4mm 0 2mm; font-size: 28pt; line-height: 1.05; letter-spacing: -1px; }
+    h2 { margin: 0 0 4mm; font-size: 15pt; color: #f8faff; letter-spacing: -.25px; }
+    h3 { margin: 0 0 2mm; font-size: 10.5pt; color: #cbd4e8; }
+    .kicker, .eyebrow { color: #8f9cff; font-size: 7.5pt; letter-spacing: 1.5px; text-transform: uppercase; font-weight: 700; }
+    .muted { color: #8f9bb0; }
+    .cover { min-height: 235mm; padding: 18mm 10mm 12mm; position: relative; border: 1px solid #28334d; border-radius: 4mm; background: linear-gradient(145deg, #0b1424, #11142a 68%, #151124); break-after: page; }
+    .brand { display: inline-flex; align-items: center; gap: 3mm; color: #fff; font-weight: 700; font-size: 15pt; }
+    .brand-mark { width: 10mm; height: 10mm; display: inline-grid; place-items: center; border-radius: 2.5mm; background: #665de2; color: #fff; font: italic 20pt Georgia, serif; }
+    .cover-main { margin-top: 42mm; }
+    .cover-target { font: 14pt ui-monospace, SFMono-Regular, Menlo, monospace; color: #b8c1ff; word-break: break-word; }
+    .cover-note { width: 75%; margin-top: 6mm; color: #9ca8bd; font-size: 11pt; }
+    .cover-meta { position: absolute; left: 10mm; right: 10mm; bottom: 12mm; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4mm; border-top: 1px solid #323d59; padding-top: 5mm; }
+    .cover-meta b { display: block; color: #dce3f4; font-size: 8pt; }
+    .cover-meta span { color: #8e9ab0; font-size: 8pt; }
+    .section { margin-bottom: 9mm; break-inside: auto; }
+    .page-section { break-before: page; }
+    .section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8mm; border-bottom: 1px solid #2b354e; padding-bottom: 2.5mm; margin-bottom: 4mm; }
+    .section-head h2 { margin: 0; }
+    .badge { color: #bbc1ff; border: 1px solid #444c7c; background: #171b35; padding: 1.3mm 2.4mm; border-radius: 2mm; font-size: 7pt; white-space: nowrap; }
+    .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3mm; margin: 0 0 5mm; }
+    .card { padding: 4mm; min-height: 20mm; background: #111a2a; border: 1px solid #29344b; border-radius: 2.5mm; }
+    .card b { display: block; color: #fff; font-size: 18pt; line-height: 1.1; }
+    .card span { display: block; color: #929db1; font-size: 7.5pt; margin-top: 1mm; }
+    .note { color: #b5bfd2; background: #101827; border-left: 2mm solid #7c72e8; padding: 3mm 4mm; margin: 3mm 0 5mm; border-radius: 0 2mm 2mm 0; }
+    table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 7.7pt; table-layout: fixed; margin: 3mm 0 5mm; border: 1px solid #2a344b; border-radius: 2mm; overflow: hidden; }
+    thead { display: table-header-group; }
+    tr { break-inside: avoid; page-break-inside: avoid; }
+    th { padding: 2.5mm 2.7mm; color: #aab6cc; background: #182238; text-align: left; text-transform: uppercase; letter-spacing: .4px; font-size: 6.8pt; font-weight: 650; border-bottom: 1px solid #34405d; }
+    td { padding: 2.7mm; color: #d5dcea; background: #0e1625; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; border-top: 1px solid #222c40; }
+    tr:nth-child(even) td { background: #111a2b; }
+    .empty { color: #778399; font-style: italic; text-align: center; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 7.1pt; }
+    .status { display: inline-block; padding: .8mm 1.6mm; border-radius: 2mm; background: #1b2b28; color: #9de2bc; font-weight: 650; font-size: 6.8pt; }
+    .risk-high { color: #ffb4ad; }
+    .risk-medium { color: #f3d08c; }
+    .risk-low { color: #aab9d7; }
+    .finding { margin: 0 0 5mm; padding: 4mm; background: #101827; border: 1px solid #2a344d; border-left: 2mm solid #7b72df; border-radius: 2.5mm; break-inside: avoid; }
+    .finding-head { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: start; gap: 3mm; }
+    .finding h3 { margin-bottom: 1mm; color: #f1f4fb; font-size: 11pt; }
+    .finding p { margin: 2mm 0; }
+    .finding .fix { margin-top: 3mm; padding: 3mm; background: #0b1321; border-radius: 2mm; color: #cdd7e9; }
+    .finding .fix b { color: #bdb7ff; }
+    .urls { margin-top: 2mm; color: #8996ad; font: 6.7pt/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    ul { margin: 2mm 0 4mm 5mm; padding-left: 4mm; color: #c9d1df; }
+    li { margin-bottom: 1.5mm; }
+    .footer { margin-top: 7mm; border-top: 1px solid #29344a; padding-top: 3mm; color: #758198; font-size: 7pt; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 4mm; }
+    .panel { padding: 4mm; background: #101827; border: 1px solid #29344b; border-radius: 2.5mm; }
+    """
+
+    summary_values = [
+        ("Assets", summary.get("hosts_inspected", len(report.get("assets", []))), "resolved hosts"),
+        ("Public IPs", summary.get("unique_public_ips", len(inventory)), "deduplicated"),
+        ("Open endpoints", summary.get("open_tcp_endpoints", 0), f'{summary.get("tcp_endpoints_checked", 0)} checked'),
+        ("DNS records", summary.get("dns_record_count", sum(len(q.get("records", [])) for q in report.get("dns_records", []))), "public DNS"),
+    ]
+    cards = "".join(
+        f'<div class="card"><b>{escape(value)}</b><span>{escape(label)}<br>{escape(note)}</span></div>'
+        for label, value, note in summary_values
+    )
+    ip_rows = []
+    for item in inventory:
+        routing = item.get("routing") or {}
+        registration = item.get("registration") or {}
+        ip_rows.append([
+            f'<span class="mono">{escape(item.get("address", ""))}</span>',
+            escape(", ".join(item.get("hosts", []))),
+            escape(", ".join(f'{asn.get("holder", "")} ({asn.get("asn", "")})' for asn in routing.get("asns", []))),
+            escape(registration.get("name") or routing.get("prefix") or ""),
+            escape(", ".join(item.get("reverse_dns", [])) or "None"),
+            escape(item.get("enrichment_status", "unknown")),
+        ])
+    dns_rows = [
+        [
+            f'<span class="mono">{escape(query.get("host", ""))}</span>',
+            escape(dns_types.get(record.get("type"), record.get("type", ""))),
+            f'<span class="mono">{escape(record.get("data", ""))}</span>',
+            escape(record.get("ttl", "")),
+        ]
+        for query in report.get("dns_records", [])
+        for record in query.get("records", [])
+    ]
+    asset_rows = []
+    for asset in report.get("assets", []):
+        checks = asset.get("checks", [])
+        open_checks = sorted(
+            f'{item.get("port")}/{item.get("service", {}).get("protocol") or "tcp"}'
+            for item in checks if item.get("state") == "open"
+        )
+        asset_rows.append([
+            f'<span class="mono">{escape(asset.get("host", ""))}</span>',
+            escape(", ".join(asset.get("addresses", []))),
+            escape(", ".join(open_checks) or "None"),
+            escape(", ".join(asset.get("sources", []))),
+        ])
+    source_rows = [
+        [
+            escape(source.get("type", "source")),
+            escape(source.get("domain") or source.get("host") or source.get("name") or ""),
+            escape(source.get("status", "")),
+            f'<span class="mono">{escape(source.get("url") or source.get("source") or "")}</span>',
+        ]
+        for source in report.get("sources", [])
+    ]
+    web = report.get("web") or {}
+    sites = web.get("sites") or []
+    web_rows = []
+    for site in sites:
+        for page in site.get("pages", [])[:100]:
+            web_rows.append([
+                f'<span class="mono">{escape(page.get("url", ""))}</span>',
+                escape(page.get("status", "")),
+                escape(page.get("content_type", "")),
+                escape(page.get("bytes", "")),
+            ])
+    form_rows = []
+    endpoint_rows = []
+    error_rows = []
+    for site in sites:
+        for form in site.get("forms", site.get("logins", [])):
+            form_rows.append([
+                f'<span class="mono">{escape(form.get("url", ""))}</span>',
+                escape(form.get("method", "")),
+                f'<span class="mono">{escape(form.get("action", ""))}</span>',
+                escape(", ".join(form.get("input_types", []))),
+            ])
+        for endpoint in site.get("endpoints", []):
+            endpoint_rows.append([
+                escape(endpoint.get("method", "")),
+                f'<span class="mono">{escape(endpoint.get("url", ""))}</span>',
+                escape(endpoint.get("kind", "")),
+            ])
+        for item in site.get("http_errors", []):
+            error_rows.append([
+                f'<span class="mono">{escape(item.get("url", ""))}</span>',
+                escape(item.get("status", "")),
+                escape(item.get("content_type", "")),
+            ])
+    alerts = _group_pdf_alerts(report)
+    finding_html = []
+    for item in alerts:
+        urls = "".join(f"<div>{escape(url)}</div>" for url in (item.get("affected_urls") or []))
+        risk_class = f"risk-{str(item.get('risk', '')).lower()}"
+        autoremediation = item.get("autoremediation") or {}
+        finding_html.append(
+            f'<article class="finding"><div class="finding-head">'
+            f'<div><h3>{escape(item.get("name", "Scanner alert"))}</h3>'
+            f'<div class="muted mono">{escape(item.get("rule_id", ""))} · {escape(item.get("category", ""))}</div></div>'
+            f'<span class="{risk_class}">{escape(item.get("risk", "Unknown"))}</span>'
+            f'<span class="badge">{escape(item.get("occurrences", 1))} occurrence(s)</span></div>'
+            f'<p class="muted">Confidence: {escape(item.get("confidence", "Unknown"))}. '
+            f'Classification: unverified scanner alert.</p>'
+            f'<div class="fix"><b>Recommended remediation</b><br>'
+            f'{escape(item.get("remediation") or "Reproduce manually and apply the minimum safe fix.")}</div>'
+            f'<p class="muted">Autoremediation: {escape("Enabled" if autoremediation.get("enabled") else "Not applied")}. '
+            f'{escape(autoremediation.get("reason") or "Manual review required.")}</p>'
+            f'<div class="urls">{urls}</div></article>'
+        )
+    limitations = report.get("limitations") or []
+    warnings = report.get("warnings") or []
+    sources_note = (
+        f"{len(report.get('sources', []))} discovery sources recorded. "
+        f"Report is a point-in-time observation and not proof of absence."
+    )
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<title>srfc report / {escape(target)}</title><style>{styles}</style></head><body>"
+        f'<section class="cover"><div class="brand"><span class="brand-mark">s</span> srfc / SECURITY REPORT</div>'
+        f'<div class="cover-main"><div class="kicker">External attack surface assessment</div>'
+        f'<h1>{escape(target)}</h1><div class="cover-target">{escape(scope.get("dast_target") or target)}</div>'
+        f'<p class="cover-note">Combined asset inventory, routing and DNS evidence, public web discovery, '
+        f'and bounded OWASP ZAP observations. Scanner findings remain unverified until independently reproduced.</p></div>'
+        f'<div class="cover-meta"><div><b>Generated</b><span>{escape(generated)}</span></div>'
+        f'<div><b>Mode</b><span>{escape("Authorized DAST" if scope.get("external_dast") else "Surface assessment")}</span></div>'
+        f'<div><b>Evidence</b><span>{escape(sources_note)}</span></div></div></section>'
+        f'<section class="section page-section"><div class="section-head"><h2>Executive summary</h2>'
+        f'<span class="badge">POINT-IN-TIME</span></div><div class="cards">{cards}</div>'
+        f'<div class="note"><b>Assessment boundary.</b> The report records observed and unverified evidence. '
+        f'No scanner alert is a confirmed vulnerability unless an independent reproduction is performed.</div>'
+        f'<div class="two-col"><div class="panel"><h3>Warnings</h3><ul>{_pdf_list(warnings) or "<li>None recorded.</li>"}</ul></div>'
+        f'<div class="panel"><h3>Limitations</h3><ul>{_pdf_list(limitations)}</ul></div></div></section>'
+        f'<section class="section page-section"><div class="section-head"><h2>Assets and IP inventory</h2>'
+        f'<span class="badge">{len(asset_rows)} assets · {len(ip_rows)} addresses</span></div>'
+        + _pdf_table(["Host", "Addresses", "Open services", "Sources"], asset_rows)
+        + _pdf_table(["IP", "Hosts", "Routing / ASN", "Registration", "PTR", "Status"], ip_rows)
+        + '</section>'
+        f'<section class="section page-section"><div class="section-head"><h2>DNS and discovery sources</h2>'
+        f'<span class="badge">{len(dns_rows)} DNS rows</span></div>'
+        + _pdf_table(["Host", "Type", "Value", "TTL"], dns_rows)
+        + _pdf_table(["Type", "Target", "Status", "Source"], source_rows)
+        + '</section>'
+        f'<section class="section page-section"><div class="section-head"><h2>Web discovery</h2>'
+        f'<span class="badge">{len(web_rows)} pages · {len(form_rows)} forms · {len(endpoint_rows)} endpoints</span></div>'
+        + _pdf_table(["Page", "Status", "Content type", "Bytes"], web_rows[:80])
+        + _pdf_table(["Form page", "Method", "Action", "Inputs"], form_rows[:60])
+        + _pdf_table(["Method", "Endpoint", "Kind"], endpoint_rows[:60])
+        + _pdf_table(["URL", "Status", "Content type"], error_rows)
+        + '</section>'
+        f'<section class="section page-section"><div class="section-head"><h2>Web and DAST findings</h2>'
+        f'<span class="badge">{len(alerts)} grouped findings</span></div>'
+        f'<div class="note">Repeated passive findings are grouped by rule and parameter. Active findings remain separated by endpoint.</div>'
+        + "".join(finding_html)
+        + '<div class="footer">Generated locally by srfc. Keep this report private; it may expose infrastructure and application evidence.</div>'
+        + "</section></body></html>"
+    )
+
+
 def render_html(report: dict) -> str:
     style = files("srfc").joinpath("report.css").read_text(encoding="utf-8")
     script = files("srfc").joinpath("report.js").read_text(encoding="utf-8")
@@ -637,4 +906,7 @@ def save_reports(report: dict, directory: Path) -> None:
 def export_reports(report: dict, directory: Path, include_pdf: bool = True) -> None:
     save_reports(report, directory)
     if include_pdf:
-        export_pdf(directory / "report.html", directory / "report.pdf")
+        with tempfile.TemporaryDirectory(prefix="srfc-pdf-document-") as temporary:
+            print_html = Path(temporary) / "report-print.html"
+            print_html.write_text(render_pdf_html(report), encoding="utf-8")
+            export_pdf(print_html, directory / "report.pdf")

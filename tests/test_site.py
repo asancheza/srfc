@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from scripts.build_site import demo_report
-from srfc.report import merge_reports, save_reports
+from srfc.report import merge_reports, render_pdf_html, save_reports
 
 
 class SiteTests(unittest.TestCase):
@@ -40,6 +40,17 @@ class SiteTests(unittest.TestCase):
             merge_reports(base, {
                 "scope": {"seeds": ["evil.example"], "external_dast": True},
             })
+
+    def test_pdf_renderer_uses_dedicated_dark_layout_sections(self):
+        report = demo_report()
+        document = render_pdf_html(report)
+        self.assertIn("@page { size: A4;", document)
+        self.assertIn("Executive summary", document)
+        self.assertIn("Assets and IP inventory", document)
+        self.assertIn("DNS and discovery sources", document)
+        self.assertIn("Web and DAST findings", document)
+        self.assertIn("background: #080d17", document)
+        self.assertNotIn("data-web-screen", document)
 
     def test_local_navigation_and_iframes_do_not_depend_on_directory_index_resolution(self):
         class Links(HTMLParser):
