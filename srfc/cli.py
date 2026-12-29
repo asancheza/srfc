@@ -1,0 +1,132 @@
+import argparse
+import math
+import sys
+from pathlib import Path
+
+from . import __version__
+from .company import company_context
+from .core import inventory, is_ip, normalize_host
+from .enrich import build_ip_inventory, enrich_report
+from .report import save_reports
+
+
+def parse_ports(value: str) -> list[int]:
+    ports = set()
+    try:
+        for part in value.split(","):
+            bounds = part.split("-")
+            if len(bounds) == 1:
+                start = end = int(bounds[0])
+            elif len(bounds) == 2:
+                start, end = map(int, bounds)
+            else:
+                raise ValueError
+            if not 1 <= start <= end <= 65535:
+                raise ValueError
+            ports.update(range(start, end + 1))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Use TCP ports such as 80,443,8000-8010 (1-65535)") from exc
+    return sorted(ports)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="srfc",
+        description="External surface inventory. Active checks require explicit authorization.",
+    )
+    parser.add_argument("--version", action="version", version=f"srfc {__version__}")
+    parser.add_argument("targets", nargs="+", help="Owned/authorized domains or public IPs, not URLs/CIDRs")
+    parser.add_argument("--active", action="store_true", help="Enable TCP and HTTP/TLS checks")
+    parser.add_argument("--authorized", action="store_true", help="Confirm permission for active checks")
+    parser.add_argument("--include-discovered", action="store_true", help="Explicitly authorize active checks of discovered subdomains too")
+    parser.add_argument("--ports", type=parse_ports, default=parse_ports("80,443"), help="TCP ports/ranges (default: 80,443)")
+    parser.add_argument("--tls-ports", type=parse_ports, default=parse_ports("443,8443"), help="Ports to inspect as HTTPS (default: 443,8443)")
+    parser.add_argument("--no-ct", action="store_true", help="Do not query crt.sh for public certificate names")
+    parser.add_argument("--no-enrich", action="store_true", help="Skip Google Public DNS, RIPEstat and RDAP enrichment")
+    parser.add_argument("--company", action="store_true", help="Collect domain RDAP and DMARC/MTA-STS/TLS-RPT DNS policies")
+    parser.add_argument("--company-web", action="store_true", help="Also fetch up to five public HTTPS pages per seed for organization metadata and published role mailboxes")
+    parser.add_argument("--wordlist", type=Path, help="Optional DNS labels, one per line; # comments supported")
+    parser.add_argument("--max-hosts", type=int, default=100, help="Maximum hosts including seeds (default: 100)")
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent workers, 1-32 (default: 8)")
+    parser.add_argument("--timeout", type=float, default=5, help="Per-socket timeout in seconds (default: 5)")
+    parser.add_argument("-o", "--output", type=Path, default=Path("srfc-report"), help="Report directory (default: srfc-report)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.active and not args.authorized:
+        parser.error("--active requires --authorized: scan only assets you own or may assess")
+    if args.include_discovered and not args.active:
+        parser.error("--include-discovered requires --active")
+    if not 1 <= args.workers <= 32:
+        parser.error("--workers must be between 1 and 32")
+    if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120:
+        parser.error("--timeout must be greater than 0 and at most 120")
+    try:
+        seeds = list(dict.fromkeys(normalize_host(target) for target in args.targets))
+        if not len(seeds) <= args.max_hosts <= 10000:
+            parser.error("--max-hosts must cover all seed targets and be at most 10000")
+        labels = []
+        if args.wordlist:
+            labels = list(dict.fromkeys(
+                line.split("#", 1)[0].strip()
+                for line in args.wordlist.read_text(encoding="utf-8").splitlines()
+                if line.split("#", 1)[0].strip()
+            ))
+            for label in labels:
+                normalize_host(f"{label}.example.com")
+                if label.startswith(".") or label.endswith("."):
+                    raise ValueError(f"Invalid wordlist label: {label!r}")
+                for seed in seeds:
+                    if not is_ip(seed):
+                        normalize_host(f"{label}.{seed}")
+    except (ValueError, OSError, UnicodeError) as exc:
+        parser.error(str(exc))
+    print(
+        f"srfc: {'authorized active' if args.active else 'DNS + public sources only'}; "
+        f"{len(seeds)} seed(s); max {args.max_hosts} hosts",
+        file=sys.stderr,
+    )
+    try:
+        def progress(message: str) -> None:
+            print(f"srfc: {message}", file=sys.stderr)
+
+        report = inventory(
+            seeds, active=args.active, include_discovered=args.include_discovered,
+            ports=args.ports, tls_ports=set(args.tls_ports), timeout=args.timeout,
+            workers=args.workers, max_hosts=args.max_hosts, use_ct=not args.no_ct,
+            labels=labels,
+            progress=progress,
+        )
+        report["scope"]["public_enrichment"] = False
+        report["dns_records"] = []
+        report["ip_inventory"] = build_ip_inventory(report)
+        report["summary"]["unique_public_ips"] = len(report["ip_inventory"])
+        if not args.no_enrich:
+            enrich_report(report, args.timeout, args.workers, progress)
+        if args.company or args.company_web:
+            company_context(report, args.timeout, args.company_web, progress)
+        save_reports(report, args.output)
+    except KeyboardInterrupt:
+        print("srfc: interrupted; no complete report produced", file=sys.stderr)
+        return 130
+    except OSError as exc:
+        print(f"srfc: failed: {exc}", file=sys.stderr)
+        return 1
+    for warning in report["warnings"]:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(f"JSON: {args.output / 'report.json'}")
+    print(f"HTML: {args.output / 'report.html'}")
+    print(f"IP inventory CSV: {args.output / 'ip-inventory.csv'}")
+    print(
+        f"{report['summary']['candidates']} candidates; "
+        f"{report['summary']['hosts_with_public_addresses']} hosts with public addresses; "
+        + (
+            f"{report['summary']['open_tcp_endpoints']} open / "
+            f"{report['summary']['tcp_endpoints_checked']} checked TCP endpoints"
+            if args.active else "active checks disabled"
+        )
+    )
+    return 2 if report["warnings"] else 0

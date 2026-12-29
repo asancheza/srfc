@@ -1,0 +1,347 @@
+import base64
+import csv
+import hashlib
+import html
+import io
+import json
+import os
+import tempfile
+from datetime import datetime
+from importlib.resources import files
+from pathlib import Path
+
+from . import __version__
+from .enrich import DNS_TYPES, build_ip_inventory
+
+
+def escape(value: object) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def render_ip_csv(report: dict) -> str:
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["ip", "family", "hosts", "asn", "network_holder", "announced_prefix",
+                     "registered_network", "ptr", "enrichment_status"])
+    for entry in report.get("ip_inventory", build_ip_inventory(report)):
+        routing = entry.get("routing") or {}
+        registration = entry.get("registration") or {}
+        row = [
+            entry["address"], str(entry["family"]), "; ".join(entry["hosts"]),
+            "; ".join(str(item["asn"]) for item in routing.get("asns", [])),
+            "; ".join(item["holder"] for item in routing.get("asns", [])),
+            routing.get("prefix") or "", registration.get("name") or "",
+            "; ".join(entry.get("reverse_dns", [])), entry["enrichment_status"],
+        ]
+        writer.writerow([
+            "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else value
+            for value in row
+        ])
+    return output.getvalue()
+
+
+def render_html(report: dict) -> str:
+    style = files("srfc").joinpath("report.css").read_text(encoding="utf-8")
+    script = files("srfc").joinpath("report.js").read_text(encoding="utf-8")
+    script_hash = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    encoded_report = base64.b64encode(
+        (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode()
+    ).decode()
+    encoded_csv = base64.b64encode(render_ip_csv(report).encode()).decode()
+    summary = report["summary"]
+    scope = report["scope"]
+    assets = report["assets"]
+    ip_inventory = report.get("ip_inventory", build_ip_inventory(report))
+    addresses = {entry["address"] for entry in ip_inventory}
+    dns_issues = sum(bool(asset["dns_error"]) for asset in assets)
+    target = ", ".join(scope["seeds"])
+    snapshot = datetime.fromisoformat(report["finished_at"]).strftime("%d %b %Y / %H:%M UTC")
+    active = scope["active"]
+    mode = "Synthetic demo" if report.get("demo") else "Active checks" if active else "Passive discovery"
+    rows = []
+    details = []
+    for index, asset in enumerate(assets):
+        observed_ips = sorted(entry["address"] for entry in ip_inventory if asset["host"] in entry["hosts"])
+        state = "public" if asset["addresses"] else "dns" if asset["dns_error"] else "excluded"
+        label = {"public": "Resolves", "dns": "DNS lookup failed", "excluded": "No public IP"}[state]
+        source_label = "Seed + certificates" if "input" in asset["sources"] else "Certificates"
+        if "wordlist" in asset["sources"]:
+            source_label = "DNS wordlist"
+        open_checks = [check for check in asset["checks"] if check["state"] == "open"]
+        service_names = sorted({
+            check.get("service", {}).get("protocol") or f"tcp/{check['port']}"
+            for check in open_checks
+        })
+        search_text = " ".join(
+            [asset["host"], *observed_ips, *asset["sources"], *service_names]
+        ).lower()
+        ip_text = "<br>".join(escape(ip) for ip in observed_ips) or '<span class="muted">Not resolved</span>'
+        rows.append(
+            f'<tr class="asset-row{" selected" if index == 0 else ""}" '
+            f'data-index="{index}" data-state="{state}" data-search="{escape(search_text)}">'
+            f'<td><button class="asset-select" type="button" data-index="{index}" '
+            f'aria-pressed="{str(index == 0).lower()}"><span class="asset-icon" aria-hidden="true">'
+            f'{"S" if "input" in asset["sources"] else "D"}</span>{escape(asset["host"])}</button></td>'
+            f'<td><span class="status {state}"><i></i>{label}</span></td>'
+            f'<td class="mono ip-cell">{ip_text}</td>'
+            f'<td class="source-cell">{source_label}</td>'
+            f'<td>{escape(", ".join(service_names)) if asset["checks"] else "Not checked"}</td></tr>'
+        )
+        endpoint_rows = []
+        for check in asset["checks"]:
+            service = check.get("service", {})
+            software = ", ".join(
+                item["product"] + (f" {item['version']}" if item["version"] else "")
+                for item in service.get("software", [])
+            )
+            endpoint_rows.append(
+                f'<div class="endpoint"><div><span class="mono">{escape(check["address"])}:'
+                f'{check["port"]}</span><span class="status '
+                f'{"public" if check["state"] == "open" else "excluded"}">{escape(check["state"])}</span></div>'
+                f'<p>{escape(service.get("protocol") or "Not identified")}'
+                f'{" / " + escape(software) if software else ""}</p>'
+                '<details><summary>Raw evidence</summary>'
+                f'<pre>{escape(json.dumps(check, indent=2, ensure_ascii=False))}</pre></details></div>'
+            )
+        detail_ips = "".join(f'<div class="ip-value mono">{escape(ip)}</div>' for ip in asset["addresses"])
+        extra_ips = sorted(set(observed_ips) - set(asset["addresses"]))
+        details.append(
+            f'<article class="asset-detail" id="asset-detail-{index}"'
+            f'{" hidden" if index else ""}><div class="detail-symbol" aria-hidden="true">D</div>'
+            f'<h3>{escape(asset["host"])}</h3><span class="status {state}"><i></i>{label}</span>'
+            '<dl><dt>Discovery source</dt>'
+            f'<dd>{escape(", ".join(asset["sources"]))}</dd><dt>System resolver addresses</dt>'
+            f'<dd>{detail_ips or "None observed"}</dd><dt>Active checks</dt>'
+            f'<dd>{escape(asset["active_check_status"].replace("_", " "))}</dd></dl>'
+            + (
+                '<h4>Additional public DNS addresses</h4>'
+                + "".join(f'<div class="ip-value mono">{escape(ip)}</div>' for ip in extra_ips)
+                + '<p class="detail-note">Additional observations only. Not added to active checks.</p>'
+                if extra_ips else ""
+            )
+            + (
+                f'<div class="notice"><strong>DNS observation</strong><p>{escape(asset["dns_error"])}</p>'
+                '<p>A certificate entry does not prove that a host still exists.</p></div>'
+                if asset["dns_error"] else ""
+            )
+            + (
+                '<details><summary>Excluded addresses</summary>'
+                f'<pre>{escape(json.dumps(asset["excluded_addresses"], indent=2))}</pre></details>'
+                if asset["excluded_addresses"] else ""
+            )
+            + '<h4>Service evidence</h4>'
+            + ("".join(endpoint_rows) or '<div class="empty-detail">No active checks performed.<br>'
+               'Ports, services and OS are unknown.</div>')
+            + '<p class="detail-note">Software versions, when present, are unverified remote claims. '
+            'No vulnerability or ownership is implied.</p></article>'
+        )
+    warning_items = "".join(f"<li>{escape(item)}</li>" for item in report["warnings"])
+    limitations = "".join(f"<li>{escape(item)}</li>" for item in report["limitations"])
+    deferred = "".join(
+        f'<li><span class="mono">{escape(item["host"])}</span> / {escape(", ".join(item["sources"]))}</li>'
+        for item in report["deferred_candidates"]
+    )
+    stat_cards = "".join(
+        f'<div class="stat"><span>{label}</span><strong>{value}</strong><small>{note}</small></div>'
+        for label, value, note in [
+            ("Discovered assets", summary["candidates"], "From seed and public sources"),
+            ("Resolving hosts", summary["hosts_with_public_addresses"], f"{dns_issues} DNS lookup failures"),
+            ("Unique public IPs", len(addresses),
+             f'{sum(entry["family"] == 4 for entry in ip_inventory)} IPv4 / '
+             f'{sum(entry["family"] == 6 for entry in ip_inventory)} IPv6'),
+            ("Open TCP endpoints", summary["open_tcp_endpoints"] if active else "&mdash;",
+             f'{summary["tcp_endpoints_checked"]} endpoints checked' if active else "Not checked in passive mode"),
+        ]
+    )
+    source_rows = "".join(
+        '<div class="source-row"><span><i class="source-dot"></i>'
+        f'{escape(source["type"].replace("_", " "))}<small>{escape(source.get("domain", ""))}</small></span>'
+        f'<span class="status {"public" if source["status"] == "ok" else "dns"}">'
+        f'{escape(source["status"])}</span></div>'
+        + (f'<p class="source-error">{escape(source["error"])}</p>' if source.get("error") else "")
+        for source in report["sources"]
+    ) or '<p class="muted">No external certificate source queried.</p>'
+    ip_rows = []
+    for entry in ip_inventory:
+        routing = entry.get("routing") or {}
+        registration = entry.get("registration") or {}
+        asns = routing.get("asns", [])
+        ip_rows.append(
+            '<tr>'
+            f'<td class="mono">{escape(entry["address"])}<small>IPv{entry["family"]}</small></td>'
+            f'<td class="mono">{"<br>".join(escape(host) for host in entry["hosts"])}</td>'
+            '<td>' + ("<br>".join(
+                f'<span class="asn">AS{item["asn"]}</span> {escape(item["holder"])}'
+                for item in asns
+            ) or "Not collected")
+            + f'<small class="mono">{escape(routing.get("prefix") or "")}</small></td>'
+            f'<td>{escape(registration.get("name") or "Not collected")}'
+            f'<small>Registration country: {escape(registration.get("country") or "not provided")}</small>'
+            f'<small class="mono">{escape(registration.get("startAddress") or "")}'
+            f'{" - " + escape(registration["endAddress"]) if registration.get("endAddress") else ""}</small></td>'
+            f'<td class="mono">{escape(", ".join(entry.get("reverse_dns", [])) or ("No PTR observed" if entry["enrichment_status"] == "ok" else "Not collected / see source status"))}</td>'
+            f'<td>{escape(entry["enrichment_status"])}<details><summary>Sources &amp; evidence</summary>'
+            f'<pre>{escape(json.dumps(entry, indent=2, ensure_ascii=False))}</pre></details></td></tr>'
+        )
+    dns_type_names = {number: name for name, number in DNS_TYPES.items()}
+    dns_rows = []
+    for query in report.get("dns_records", []):
+        for record in query["records"]:
+            dns_rows.append(
+                f'<tr><td class="mono">{escape(query["host"])}</td>'
+                f'<td><span class="asn">{escape(dns_type_names.get(record["type"], record["type"]))}</span></td>'
+                f'<td class="dns-value mono">{escape(record["data"])}</td>'
+                f'<td>{escape(record["ttl"])}</td></tr>'
+            )
+    company = report.get("company")
+    company_html = ""
+    if company:
+        contact_rows = "".join(
+            f'<tr><td class="mono">{escape(item["email"])}</td><td>{escape(item["source"])}</td>'
+            f'<td>{escape(item["confidence"])}</td></tr>'
+            for item in company["contacts"]
+        )
+        company_html = (
+            '<section class="info-panel" id="company"><div class="panel-heading">'
+            '<h2>Organization &amp; published contacts</h2><span class="subtle">PUBLIC EVIDENCE</span></div>'
+            '<p class="panel-note">Website metadata is self-declared. A registrar is not the company. '
+            'Only published role mailboxes are included; no inferred addresses or personal contacts.</p>'
+            '<div class="table-wrap"><table><thead><tr><th>ROLE MAILBOX</th><th>SOURCE URL</th><th>CONFIDENCE</th>'
+            '</tr></thead><tbody>'
+            + (contact_rows or '<tr><td colspan="3">No published role mailbox observed'
+               + ("." if company["website_enabled"] else "; website collection disabled.") + '</td></tr>')
+            + '</tbody></table></div>'
+            + "".join(
+                f'<details><summary>{label}</summary><pre>'
+                f'{escape(json.dumps(company[key], indent=2, ensure_ascii=False))}</pre></details>'
+                for label, key in [
+                    ("Self-declared organization metadata", "organizations"),
+                    ("Domain registration, registrar & DNSSEC", "domain_registration"),
+                    ("DMARC / MTA-STS / TLS reporting DNS", "mail_policies"),
+                    ("Public pages and collection errors", "websites"),
+                ]
+            )
+            + '</section>'
+        )
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+        f"style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'; "
+        'base-uri \'none\'; form-action \'none\'">'
+        f'<title>srfc / {escape(target)}</title><style>{style}</style></head><body>'
+        '<aside class="sidebar"><a class="brand" href="#overview"><span class="brand-mark">s</span>'
+        'srfc<span class="brand-label">EXTERNAL SURFACE</span></a>'
+        '<div class="workspace"><span class="workspace-icon">S</span><div>Surface workspace'
+        '<small>Local inventory</small></div><span class="muted">v1</span></div>'
+        '<div class="nav-label">WORKSPACE</div><nav aria-label="Report navigation">'
+        '<a class="nav-item active" href="#overview"><span class="nav-icon">/</span>Overview</a>'
+        f'<a class="nav-item" href="#inventory"><span class="nav-icon">#</span>Assets<span class="nav-count">{len(assets)}</span></a>'
+        f'<a class="nav-item" href="#ip-inventory"><span class="nav-icon">:</span>IP inventory<span class="nav-count">{len(addresses)}</span></a>'
+        '<a class="nav-item" href="#dns-records"><span class="nav-icon">@</span>DNS records</a>'
+        + ('<a class="nav-item" href="#company"><span class="nav-icon">C</span>Organization &amp; contacts</a>' if company else "")
+        +
+        '<a class="nav-item" href="#sources"><span class="nav-icon">~</span>Discovery sources</a>'
+        '<a class="nav-item" href="#scope"><span class="nav-icon">+</span>Scope &amp; limits</a>'
+        '</nav><div class="nav-label">CURRENT SNAPSHOT</div>'
+        f'<div class="snapshot-domain"><i></i>{escape(target)}</div>'
+        '<div class="sidebar-bottom"><span class="local-dot"></span> Local report'
+        '<p>Point-in-time observations.<br>No background scanning.</p>'
+        f'<span class="version">srfc {__version__} / self-contained</span></div></aside>'
+        '<main id="overview"><header><div class="breadcrumb">Workspace <span>/</span> External surface</div>'
+        f'<div class="header-right"><span class="mode">{mode}</span><span class="avatar">S</span></div></header>'
+        '<div class="page"><div class="page-heading"><div><div class="eyebrow">SURFACE INTELLIGENCE</div>'
+        '<h1>External surface<span class="title-dot">.</span></h1>'
+        f'<p>Publicly observable assets for <strong>{escape(target)}</strong>. One snapshot, traceable evidence.</p>'
+        '</div><div class="page-actions"><a class="button" download="ip-inventory.csv" '
+        f'href="data:text/csv;base64,{encoded_csv}">IP inventory CSV</a>'
+        '<a class="button" download="srfc-report.json" '
+        f'href="data:application/json;base64,{encoded_report}"><span aria-hidden="true">&#8595;</span> Export JSON</a></div></div>'
+        f'<div class="snapshot-line"><span class="snapshot-tag">SNAPSHOT</span>{snapshot}'
+        '<span class="snapshot-separator">/</span>No live monitoring</div>'
+        f'<section class="stats" aria-label="Discovery summary">{stat_cards}</section>'
+        + (
+            f'<div class="observation-banner"><span class="banner-icon">!</span><div><strong>'
+            f'{len(report["warnings"])} observation warning(s)</strong>'
+            '<span>See source and DNS details below. These are not vulnerability findings.</span></div>'
+            '<a href="#warnings">View details &#8599;</a></div>'
+            if report["warnings"] else ""
+        )
+        + '<section id="inventory" class="explorer"><div class="resource-panel">'
+        '<div class="panel-toolbar"><div class="panel-title">Asset inventory '
+        f'<span class="count">{len(assets)}</span></div><label class="search">'
+        '<span aria-hidden="true">&#9906;</span><input id="asset-search" type="search" '
+        'placeholder="Search assets or IPs..." aria-label="Search assets or IPs"><kbd>/</kbd></label></div>'
+        '<div class="filters" role="group" aria-label="Filter assets">'
+        '<button class="filter active" type="button" data-filter="all" aria-pressed="true">All assets</button>'
+        '<button class="filter" type="button" data-filter="public" aria-pressed="false">Resolving</button>'
+        '<button class="filter" type="button" data-filter="dns" aria-pressed="false">DNS lookup failed</button>'
+        '</div><div class="table-wrap"><table><thead><tr><th>ASSET</th><th>SYSTEM DNS</th>'
+        '<th>PUBLIC ADDRESSES</th><th>SOURCE</th><th>SERVICES</th></tr></thead><tbody>'
+        + "".join(rows)
+        + '<tr id="empty-results" hidden><td colspan="5">No assets match your search.</td></tr>'
+        '</tbody></table></div><div class="table-footer"><span id="visible-count" aria-live="polite">'
+        f'{len(assets)} of {len(assets)} assets</span><span>Click an asset to inspect its evidence</span></div></div>'
+        '<aside class="inspector" aria-label="Asset details"><div class="inspector-label">ASSET DETAILS</div>'
+        + "".join(details)
+        + '<p id="no-selection" class="empty-detail" hidden>No matching asset selected.</p>'
+        '</aside></section>'
+        '<section id="ip-inventory" class="info-panel inventory-section"><div class="panel-heading">'
+        f'<h2>IP inventory <span class="count">{len(addresses)}</span></h2>'
+        '<span class="subtle">DEDUPLICATED / OBSERVED RELATIONSHIPS</span></div>'
+        '<p class="panel-note">System resolver and public DNS observations are combined here. '
+        'Network registration and ASN identify the network, not the owner of the website or an origin server. '
+        'Registered ranges are context only, not scan targets.</p>'
+        '<div class="table-wrap"><table><thead><tr><th>PUBLIC IP</th><th>OBSERVED HOSTS</th>'
+        '<th>ASN / ANNOUNCED PREFIX</th><th>NETWORK REGISTRATION</th><th>REVERSE DNS</th>'
+        '<th>ENRICHMENT</th></tr></thead><tbody>'
+        + ("".join(ip_rows) or '<tr><td colspan="6">No public addresses observed.</td></tr>')
+        + '</tbody></table></div></section>'
+        '<section id="dns-records" class="info-panel"><div class="panel-heading"><h2>DNS records</h2>'
+        '<span class="subtle">GOOGLE PUBLIC DNS / SEEDS AND SUBDOMAINS</span></div>'
+        '<p class="panel-note">MX, NS and CNAME may identify third-party dependencies. '
+        'They are not automatically authorized scan targets.</p>'
+        '<div class="table-wrap"><table><thead><tr><th>QUERY NAME</th><th>TYPE</th><th>VALUE</th><th>TTL (S)</th>'
+        '</tr></thead><tbody>'
+        + ("".join(dns_rows) or '<tr><td colspan="4">No supplemental DNS records collected. See source status.</td></tr>')
+        + '</tbody></table></div></section>'
+        + company_html
+        +
+        '<div class="lower-grid"><section class="info-panel" id="sources">'
+        '<div class="panel-heading"><h2>Discovery sources</h2><span class="subtle">PROVENANCE</span></div>'
+        + f'<div class="source-list">{source_rows}</div>'
+        + '<p class="panel-note">Certificate history is a discovery lead, not proof of a currently reachable service.</p>'
+        '</section><section class="info-panel" id="scope"><div class="panel-heading">'
+        '<h2>Scope &amp; limits</h2><span class="subtle">EXPLICIT BOUNDARIES</span></div>'
+        f'<p class="scope-target mono">{escape(target)}</p>'
+        '<p class="panel-note">No IP-range expansion. No redirect following. Non-public IPs are excluded.</p>'
+        '<details><summary>Full scope and settings</summary>'
+        f'<pre>{escape(json.dumps(scope, indent=2))}</pre></details></section></div>'
+        '<section class="info-panel" id="warnings"><div class="panel-heading"><h2>Observation log</h2>'
+        f'<span class="subtle">{len(report["warnings"])} WARNINGS</span></div>'
+        f'<ul class="log-list">{warning_items or "<li>No warnings reported.</li>"}</ul></section>'
+        '<details class="info-panel"><summary>Discovered but deferred by host limit '
+        f'({summary["deferred_hosts"]})</summary><ul>{deferred or "<li>None.</li>"}</ul></details>'
+        f'<details class="info-panel"><summary>Coverage &amp; limitations</summary><ul>{limitations}</ul></details>'
+        '<footer><span>srfc / external surface inventory</span>'
+        '<span>Observations, not a vulnerability assessment.</span></footer></div></main>'
+        f'<script data-srfc>{script}</script></body></html>'
+    )
+
+
+def atomic_write(path: Path, text: str) -> None:
+    descriptor, temporary = tempfile.mkstemp(prefix=".srfc-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(text)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def save_reports(report: dict, directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    atomic_write(directory / "report.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    atomic_write(directory / "report.html", render_html(report))
+    atomic_write(directory / "ip-inventory.csv", render_ip_csv(report))

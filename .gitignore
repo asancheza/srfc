@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+srfc-report/
+report.html
+report.json
+ip-inventory.csv
+docs/demo/

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A local-first CLI for external surface discovery. Connect domains, IPs, DNS, networks, and public evidence in one clear report.">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta property="og:title" content="srfc — Know what the internet can see.">
+  <meta property="og:description" content="External surface discovery. Local execution. Traceable evidence.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+  <title>srfc — Know what the internet can see.</title>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="wrap navigation" aria-label="Main navigation">
+      <a class="brand" href="./" aria-label="srfc home"><span class="brand-mark" aria-hidden="true">s</span>srfc<span class="brand-tag">EXTERNAL SURFACE</span></a>
+      <div class="nav-links"><a href="#product">Product</a><a href="demo/">Demo</a><a href="guide.html">Documentation</a><a href="https://github.com/asancheza/srfc">GitHub <span aria-hidden="true">↗</span></a></div>
+      <a class="button small" href="#get-started">Get started <span aria-hidden="true">→</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap">
+      <div class="hero-copy">
+        <a class="release-pill" href="demo/"><span class="tiny-dot"></span> Local-first surface intelligence <span aria-hidden="true">↗</span></a>
+        <h1>Know what the<br>internet can <span>see.</span></h1>
+        <p class="hero-description">Turn a domain into a connected view of its public surface. Domains, IPs, DNS, services, and evidence. Less noise. More context.</p>
+        <div class="hero-actions"><a class="button primary" href="demo/">Explore the demo <span aria-hidden="true">↗</span></a><a class="text-link" href="#get-started">Run locally <span aria-hidden="true">→</span></a></div>
+        <div class="hero-meta"><span>Python 3.11+</span><i></i><span>No runtime dependencies</span><i></i><span>Your machine, your scope</span></div>
+      </div>
+      <div class="terminal" aria-label="Illustrative CLI workflow, not an executed scan">
+        <div class="terminal-bar"><div class="window-dots"><i></i><i></i><i></i></div><span>srfc / local workspace</span><span class="terminal-label">ILLUSTRATION</span></div>
+        <div class="terminal-body"><p><span class="prompt">❯</span> srfc acme.example -o report</p><p class="terminal-muted">A single seed. An explicit boundary.</p><div class="terminal-step"><span>01</span><div>Discover public names<small>Certificate transparency + DNS</small></div><span class="step-done">✓</span></div><div class="terminal-step"><span>02</span><div>Connect the infrastructure<small>IPv4 / IPv6 · ASN · registered networks</small></div><span class="step-done">✓</span></div><div class="terminal-step"><span>03</span><div>Keep the evidence<small>Source URLs, timestamps, and limitations</small></div><span class="step-done">✓</span></div><div class="terminal-output"><span class="file-icon">↳</span> report.html <span>report.json</span> <span>ip-inventory.csv</span></div></div>
+        <div class="terminal-footer"><span class="tiny-dot green"></span> Runs locally. No scan is started by this website.</div>
+      </div>
+    </section>
+
+    <div class="principles wrap"><span>DISCOVER WITH BOUNDARIES</span><span>CONNECT THE EVIDENCE</span><span>KEEP UNCERTAINTY VISIBLE</span><span>EXPORT WHAT YOU OBSERVE</span></div>
+
+    <section class="preview-section wrap" id="preview" aria-labelledby="preview-title">
+      <div class="preview-heading"><div><span class="eyebrow">THE SURFACE, IN CONTEXT</span><h2 id="preview-title">From scattered clues.<br>To a clear picture.</h2></div><div><p>A searchable inventory and a focused inspector. Every address has a relationship. Every claim has a source.</p><a class="text-link" href="demo/">Open the interactive report <span aria-hidden="true">↗</span></a></div></div>
+      <div class="product-frame">
+        <div class="product-frame-bar"><span><span class="tiny-dot"></span> acme.example / surface overview</span><span class="demo-label">SYNTHETIC DEMO</span></div>
+        <div class="preview-viewport"><iframe src="demo/" title="Interactive srfc report using synthetic, non-routable example data" loading="lazy" sandbox="allow-scripts allow-downloads"></iframe></div>
+        <div class="preview-caption"><span>Illustrative data only. No real organization, target, or scan.</span><a href="demo/">Open full screen ↗</a></div>
+      </div>
+    </section>
+
+    <section class="product-section wrap" id="product" aria-labelledby="product-title">
+      <div class="section-heading"><span class="eyebrow">THE RIGHT AMOUNT OF CONTEXT</span><h2 id="product-title">An inventory.<br>Not another pile of output.</h2><p>Bring discovery, infrastructure, and public evidence into the same workflow.</p></div>
+      <div class="feature-grid">
+        <article class="feature-card"><div class="feature-art relation-art" aria-hidden="true"><span class="diagram-domain">domain</span><div class="diagram-branches"><span>DNS</span><span>IPs</span><span>services</span></div></div><span class="number">01 / DISCOVER</span><h3>Start with a domain.</h3><p>Find concrete names in public certificates and resolve their addresses. Keep source attribution, stale names, and discovery limits visible.</p><a href="guide.html#discovery">Understand discovery →</a></article>
+        <article class="feature-card"><div class="feature-art network-art" aria-hidden="true"><div><span>203.0.113.10</span><small>IPv4 address</small></div><div class="network-divider"></div><div><span>AS64496</span><small>Example network</small></div></div><span class="number">02 / CONNECT</span><h3>Know what an IP means.</h3><p>Deduplicate IPv4 and IPv6, relate addresses to hosts, and inspect ASN, announced prefix, network registration, and reverse DNS.</p><a href="guide.html#network">Read network evidence →</a></article>
+        <article class="feature-card"><div class="feature-art evidence-art" aria-hidden="true"><div><span class="evidence-dot"></span>Observed<span>DNS answer</span></div><div><span class="evidence-dot purple"></span>Claimed<span>Server header</span></div><div><span class="evidence-dot amber"></span>Unknown<span>Origin version</span></div></div><span class="number">03 / UNDERSTAND</span><h3>Evidence over assumptions.</h3><p>Inspect raw observations alongside their sources. A shared IP is not ownership. A software banner is not a verified vulnerability.</p><a href="guide.html#evidence">Explore the methodology →</a></article>
+      </div>
+      <div class="capabilities">
+        <article><span class="capability-icon">↗</span><h3>Authorized active checks</h3><p>Opt in to scoped TCP checks, HTTP headers, verified TLS certificates, and unsolicited service banners.</p></article>
+        <article><span class="capability-icon">@</span><h3>Public organization context</h3><p>Domain registration, mail policies, and explicitly published role mailboxes. No guessed personal addresses.</p></article>
+        <article><span class="capability-icon">↓</span><h3>Portable by design</h3><p>Self-contained HTML, structured JSON, and a deduplicated IP CSV. No reporting server to maintain.</p></article>
+      </div>
+    </section>
+
+    <section class="workflow-section wrap">
+      <div class="section-heading"><span class="eyebrow">A DELIBERATE WORKFLOW</span><h2>Public discovery first.<br>Active checks by choice.</h2><p>One CLI. Clear boundaries between collecting public information and connecting to a service.</p></div>
+      <div class="workflow"><article><span class="step-number">1</span><h3>Define your seed</h3><p>Provide a domain or public IP. No automatic subnet expansion.</p></article><article><span class="step-number">2</span><h3>Collect and correlate</h3><p>Names, addresses, public DNS records, routing, and registration.</p></article><article><span class="step-number">3</span><h3>Choose active scope</h3><p>Explicit authorization, chosen TCP ports, and optional discovered hosts.</p></article><article><span class="step-number">4</span><h3>Inspect the report</h3><p>Search assets, inspect sources, and export the underlying observations.</p></article></div>
+    </section>
+
+    <section class="install-section wrap" id="get-started" aria-labelledby="install-title">
+      <div class="section-heading"><span class="eyebrow">GET STARTED</span><h2 id="install-title">A small tool.<br>A clearer surface.</h2><p>macOS or Linux with Python 3.11+. Install in an isolated virtual environment. No agent or server required.</p><a class="text-link" href="guide.html#installation">Installation &amp; source disclosure →</a></div>
+      <div class="install-panel"><div class="code-heading"><span>INSTALL FROM SOURCE</span><button type="button" class="copy-button" data-copy="install-command">Copy</button></div><pre id="install-command"><code>git clone https://github.com/asancheza/srfc.git
+cd srfc
+python3 -m venv .venv
+.venv/bin/python -m pip install .</code></pre><div class="install-note">Use <code>.venv/bin/srfc</code>, or activate <code>.venv</code> to use <code>srfc</code>.</div></div>
+    </section>
+
+    <section class="command-section wrap" aria-labelledby="command-title">
+      <div class="command-intro"><span class="eyebrow">BUILD YOUR LOCAL COMMAND</span><h2 id="command-title">Your domain. Your scope.</h2><p>This only formats a command. It does not submit your domain or start a scan.</p></div>
+      <div class="command-builder"><label for="target-domain">Domain you own or are authorized to assess</label><input id="target-domain" type="text" value="your-domain.example" spellcheck="false" autocomplete="off" aria-describedby="domain-error"><div id="domain-error" class="input-error" role="alert" hidden>Enter a domain name, not a URL, IP range, or command.</div><div class="command-tabs" role="group" aria-label="Command mode"><button type="button" class="command-tab active" data-mode="discovery" aria-pressed="true">Public discovery</button><button type="button" class="command-tab" data-mode="active" aria-pressed="false">Authorized TCP</button><button type="button" class="command-tab" data-mode="company" aria-pressed="false">Company context</button></div><div class="generated-row"><pre><code id="generated-command">.venv/bin/srfc your-domain.example -o report</code></pre><button type="button" class="copy-button" data-copy="generated-command">Copy</button></div><p id="command-note" class="builder-note">Queries public certificate, DNS, routing, and registration services. No target service connections.</p></div>
+    </section>
+
+    <section class="boundaries wrap"><div><span class="eyebrow">HONEST ABOUT WHAT IT KNOWS</span><h2>Visibility, not omniscience.</h2></div><p>CDNs can hide an origin. Names can outlive a service. Versions can be concealed or misleading. srfc keeps these limits explicit instead of turning guesses into findings.</p><a class="text-link" href="guide.html#limitations">Read coverage &amp; limitations →</a></section>
+  </main>
+  <footer class="site-footer wrap"><a class="brand" href="./"><span class="brand-mark" aria-hidden="true">s</span>srfc</a><p>Local execution. Traceable evidence.</p><div><a href="guide.html">Documentation</a><a href="https://github.com/asancheza/srfc">Source</a><a href="https://github.com/asancheza/srfc/issues">Issues</a></div><span class="footer-note">Source available · Python CLI · v0.1</span></footer>
+  <div id="copy-status" class="copy-status" role="status" aria-live="polite"></div>
+  <noscript><p class="noscript-note">The documentation, links, and CLI examples work without JavaScript. Enable it for the command formatter and demo filters.</p></noscript>
+</body>
+</html>

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "srfc"
+version = "0.1.0"
+description = "Scoped external surface discovery with HTML and JSON reports"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+srfc = "srfc.cli:main"
+
+[tool.setuptools]
+packages = ["srfc"]
+
+[tool.setuptools.package-data]
+srfc = ["report.css", "report.js"]

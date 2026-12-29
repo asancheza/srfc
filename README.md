@@ -1,0 +1,153 @@
+# srfc
+
+Inventario de superficie externa en una CLI local, sin dependencias de runtime.
+Requiere Python 3.11 o posterior. Genera `report.html`, `report.json` e
+`ip-inventory.csv`.
+
+Web y documentacion: GitHub Pages, generadas desde `docs/`.
+La demo publica es enteramente sintetica; no publica informes de objetivos.
+Para construirla sin acceso a red: `python3 scripts/build_site.py`.
+El sitio estatico no ejecuta escaneos ni envia el dominio del generador de
+comandos; la CLI se ejecuta localmente.
+
+## Uso
+
+Desde esta carpeta, sin instalar nada:
+
+```sh
+python3 -m srfc --help
+python3 -m srfc --version
+python3 -m srfc tu-dominio.com -o informe
+```
+
+El segundo comando consulta certificados publicos en **crt.sh**, resuelve
+direcciones y enriquece el inventario con Google Public DNS (DNS sobre HTTPS),
+RIPEstat (ASN/prefijos anunciados) y RDAP (registro de redes). No conecta con
+los servicios del objetivo. Los nombres se comparten con crt.sh, Google y el
+resolvedor configurado; las IP con RIPEstat y los registros RDAP correspondientes.
+Puedes desactivar crt.sh con `--no-ct` y el enriquecimiento con `--no-enrich`.
+
+Solo sobre activos propios o con permiso:
+
+```sh
+python3 -m srfc tu-dominio.com --active --authorized -o informe
+```
+
+Por defecto comprueba TCP 80/443 **solo del dominio introducido**. Para autorizar
+tambien los subdominios descubiertos:
+
+```sh
+python3 -m srfc tu-dominio.com --active --authorized --include-discovered \
+  --ports 22,80,443,8080,8443 --max-hosts 200 -o informe
+```
+
+No uses literalmente los dominios de ejemplo: sustituyelos por los autorizados.
+Acepta varios dominios/IP publicas separados por espacios. No acepta URL ni CIDR.
+La autorizacion es una confirmacion del operador, no una prueba de propiedad.
+Los subdominios delegados a terceros tambien necesitan permiso antes de incluirlos.
+
+Opcionalmente, `--wordlist etiquetas.txt` prueba nombres mediante DNS: una etiqueta
+por linea (`www`, `api`, `staging`, etc.; admite comentarios con `#`). No incluye
+una lista de fuerza bruta por defecto.
+
+## Organizacion y contactos publicados
+
+```sh
+python3 -m srfc tu-dominio.com --company -o informe
+python3 -m srfc tu-dominio.com --company-web -o informe
+```
+
+`--company` consulta RDAP del dominio (registrador, fechas, estados, DNSSEC)
+y TXT de DMARC, MTA-STS y TLS-RPT. No conserva datos personales del registrante.
+`--company-web` incluye lo anterior y realiza hasta cinco GET HTTPS por dominio
+inicial: portada, `/.well-known/security.txt` y enlaces de contacto/about/privacy/legal
+publicados en esas paginas. Es **lectura web activa**, aunque no escanea puertos;
+requiere activacion explicita y el informe lo registra.
+
+No sigue redirecciones, no visita otros hosts, no ejecuta JavaScript ni envia
+formularios. Valida TLS y conecta solo con IP publicas comprobadas. Cada pagina
+se limita a 512 KiB. Los fallos quedan en el informe; no se sortean bloqueos.
+La identidad de la empresa se recoge de JSON-LD Organization/Corporation y es
+autodeclarada, no una identidad legal verificada. Recoge titulo y descripcion
+de pagina sin guardar el cuerpo completo.
+
+Solo se conservan buzones de funcion publicados (`info@`, `support@`, `security@`,
+etc.) con su URL de procedencia, sin probar si reciben correo. No se generan
+direcciones, no se recolectan correos personales ni se extraen contactos de
+redes sociales. Un registrador/proveedor de red no se presenta como la empresa.
+Ausencia de resultados no significa ausencia de empresa, contactos o politicas.
+
+Para disponer del comando `srfc` en un entorno virtual:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install .
+.venv/bin/srfc --help
+```
+
+## Que obtiene y que no
+
+- Nombres concretos en certificados publicos y direcciones DNS actuales.
+- Procedencia de cada nombre y errores de descubrimiento.
+- Estado TCP por direccion/puerto: abierto, cerrado, sin respuesta o error.
+- HEAD HTTP(S), cabeceras (sin Set-Cookie), TLS y certificado verificado.
+- Banners espontaneos de otros puertos, sin enviar pruebas de explotacion.
+- Productos/versiones declarados en Server, X-Powered-By y saludos SSH,
+  separados de la evidencia original y marcados como no verificados.
+- Candidatos descubiertos pero no inspeccionados por el limite de hosts:
+  no se pierden del JSON ni del HTML.
+- Inventario deduplicado de IP, dominios relacionados, IPv4/IPv6 y procedencia.
+- DNS A, AAAA, CNAME, MX, NS, TXT, CAA y SOA de los dominios iniciales.
+- DNS A/AAAA/CNAME de hasta 100 hosts inspeccionados; IPv6 no depende de que
+  la maquina local tenga conectividad IPv6.
+- Resolucion inversa PTR, ASN, prefijo anunciado y nombre/rango de registro.
+- Informe autocontenido estilo Linear/kube-commander con busqueda, filtros,
+  inspector de activos y descarga del JSON/CSV sin servicios web ni dependencias.
+
+**No garantiza descubrir todo.** No descubre automaticamente dominios raiz
+relacionados, IP de origen detras de CDN, registros historicos, UDP ni servicios
+autenticados. No determina el SO de forma fiable ni correlaciona CVE. Un banner
+es una afirmacion remota, no una version confirmada.
+
+No amplia IP a rangos, no sigue redirecciones y no conecta con direcciones privadas,
+reservadas o no globales. Las conexiones usan la IP ya validada para evitar una
+segunda resolucion del objetivo. Una IP compartida/CDN no demuestra propiedad:
+comprueba la atribucion antes de elegir puertos o incluir subdominios.
+Los rangos registrados/anunciados son contexto, no objetivos de escaneo.
+El pais de RDAP es un dato de registro, no una geolocalizacion verificada.
+Las respuestas de DNS publico y del resolvedor local se conservan por separado;
+el inventario IP combina ambas. No se escanean automaticamente las IP adicionales
+observadas mediante DNS publico ni las dependencias externas MX/NS/CNAME.
+
+HTTP se interpreta en 80/8000/8080/8888; HTTPS en los puertos de `--tls-ports`
+(443/8443 por defecto, sin agregarlos a `--ports`). En los demas se intenta leer
+un banner. HEAD no descarga cuerpos ni ejecuta JavaScript. Un certificado no
+confiable/caducado produce un error explicito; no se desactiva la validacion TLS.
+
+El limite por defecto es 100 hosts y 8 trabajadores. `--timeout` limita operaciones
+de socket individuales, no la duracion total ni el resolvedor DNS del sistema.
+El informe avisa si se alcanza un limite o falla una fuente. Los puertos
+sin respuesta no se consideran cerrados. Los certificados wildcard no se
+convierten en hosts concretos.
+El enriquecimiento se limita a 100 IP unicas y 8 trabajadores; las restantes
+siguen en el inventario con estado `deferred`. Los fallos de fuentes se muestran
+como advertencias, no como ausencia de infraestructura.
+
+La CLI muestra las fases en stderr. Cada host distingue comprobaciones activas
+desactivadas, no autorizadas para subdominios, sin IP publica o completadas.
+Un resultado sin puertos comprobados no significa que no haya puertos abiertos.
+
+Los informes pueden contener inventario sensible: guardalos y compartelos con
+cuidado. Cada archivo se escribe atomicamente con permisos restrictivos; una
+ejecucion posterior en la misma carpeta reemplaza los informes anteriores.
+
+Salida: `0` sin advertencias, `2` con resultados parciales/advertencias o argumentos
+invalidos, `1` por error de escritura/operacion, `130` por interrupcion.
+
+## Desarrollo
+
+Las pruebas son offline; no escanean objetivos reales:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
