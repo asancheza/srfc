@@ -52,6 +52,33 @@ class SiteTests(unittest.TestCase):
         self.assertIn("background: #080d17", document)
         self.assertNotIn("data-web-screen", document)
 
+    def test_pdf_ports_and_version_analysis_are_visible(self):
+        report = demo_report()
+        asset = report["assets"][0]
+        asset["checks"] = [{
+            "address": "203.0.113.10", "port": 22, "state": "open",
+            "service": {
+                "protocol": "ssh",
+                "software": [{"product": "OpenSSH", "version": "8.9p1 Ubuntu 3ubuntu0.18"}],
+            },
+            "nmap": {
+                "service": {"name": "ssh", "product": "OpenSSH", "version": "8.9p1 Ubuntu 3ubuntu0.18",
+                            "method": "probed", "conf": "10"},
+                "cpe": ["cpe:/a:openbsd:openssh:8.9p1"],
+            },
+            "vulnerability_analysis": [{
+                "product": "OpenSSH", "observed_version": "8.9p1 Ubuntu 3ubuntu0.18",
+                "classification": "versioned_ubuntu_package_fingerprint",
+                "checked": [{"id": "CVE-2024-6387", "status": "fixed_in_ubuntu_backport"}],
+                "limitation": "Banner match.",
+            }],
+        }]
+        document = render_pdf_html(report)
+        self.assertIn("OpenSSH 8.9p1 Ubuntu 3ubuntu0.18", document)
+        self.assertIn("versioned_ubuntu_package_fingerprint", document)
+        self.assertIn("CVE-2024-6387", document)
+        self.assertNotIn("No observations.", document.split("Web discovery")[0])
+
     def test_local_navigation_and_iframes_do_not_depend_on_directory_index_resolution(self):
         class Links(HTMLParser):
             def __init__(self):

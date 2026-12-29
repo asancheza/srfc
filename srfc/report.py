@@ -257,7 +257,8 @@ def render_pdf_html(report: dict) -> str:
         for record in query.get("records", [])
     ]
     asset_rows = []
-    endpoint_rows = []
+    port_rows = []
+    version_rows = []
     for asset in report.get("assets", []):
         checks = asset.get("checks", [])
         open_checks = sorted(
@@ -289,7 +290,7 @@ def render_pdf_html(report: dict) -> str:
             products.extend(
                 item for item in detected_products if item not in products
             )
-            endpoint_rows.append([
+            port_rows.append([
                 f'<span class="mono">{escape(check.get("address", ""))}</span>',
                 escape(check.get("port", "")),
                 escape(check.get("state", "")),
@@ -298,6 +299,18 @@ def render_pdf_html(report: dict) -> str:
                 escape(detected_service.get("method") or service.get("probe_method") or "native"),
                 escape(detected_service.get("conf") or "unverified"),
             ])
+            for analysis in check.get("vulnerability_analysis", []):
+                cves = ", ".join(
+                    f"{item['id']} ({item['status']})" for item in analysis.get("checked", [])
+                )
+                version_rows.append([
+                    f'<span class="mono">{escape(check.get("address", ""))}:{escape(check.get("port", ""))}</span>',
+                    escape(analysis.get("product", "")),
+                    escape(analysis.get("observed_version") or "Unknown / hidden"),
+                    escape(analysis.get("classification", "")),
+                    escape(cves or "No reliable CVE mapping"),
+                    escape(analysis.get("limitation", "")),
+                ])
     source_rows = [
         [
             escape(source.get("type", "source")),
@@ -319,7 +332,7 @@ def render_pdf_html(report: dict) -> str:
                 escape(page.get("bytes", "")),
             ])
     form_rows = []
-    endpoint_rows = []
+    web_endpoint_rows = []
     error_rows = []
     for site in sites:
         for form in site.get("forms", site.get("logins", [])):
@@ -330,7 +343,7 @@ def render_pdf_html(report: dict) -> str:
                 escape(", ".join(form.get("input_types", []))),
             ])
         for endpoint in site.get("endpoints", []):
-            endpoint_rows.append([
+            web_endpoint_rows.append([
                 escape(endpoint.get("method", "")),
                 f'<span class="mono">{escape(endpoint.get("url", ""))}</span>',
                 escape(endpoint.get("kind", "")),
@@ -424,7 +437,11 @@ def render_pdf_html(report: dict) -> str:
         + _pdf_table(["Host", "Addresses", "Open services", "Sources"], asset_rows)
         + _pdf_table(
             ["IP", "Port", "State", "Service", "Product / version", "Probe", "Confidence"],
-            endpoint_rows,
+            port_rows,
+        )
+        + _pdf_table(
+            ["Endpoint", "Product", "Observed version", "Fingerprint class", "CVE assessment", "Limitation"],
+            version_rows,
         )
         + _pdf_table(["IP", "Hosts", "Routing / ASN", "Registration", "PTR", "Status"], ip_rows)
         + '</section>'
@@ -434,10 +451,10 @@ def render_pdf_html(report: dict) -> str:
         + _pdf_table(["Type", "Target", "Status", "Source"], source_rows)
         + '</section>'
         f'<section class="section page-section"><div class="section-head"><h2>Web discovery</h2>'
-        f'<span class="badge">{len(web_rows)} pages · {len(form_rows)} forms · {len(endpoint_rows)} endpoints</span></div>'
+        f'<span class="badge">{len(web_rows)} pages · {len(form_rows)} forms · {len(web_endpoint_rows)} endpoints</span></div>'
         + _pdf_table(["Page", "Status", "Content type", "Bytes"], web_rows[:80])
         + _pdf_table(["Form page", "Method", "Action", "Inputs"], form_rows[:60])
-        + _pdf_table(["Method", "Endpoint", "Kind"], endpoint_rows[:60])
+        + _pdf_table(["Method", "Endpoint", "Kind"], web_endpoint_rows[:60])
         + _pdf_table(["URL", "Status", "Content type"], error_rows)
         + '</section>'
         + (
