@@ -148,11 +148,28 @@ class LoginPage(HTMLParser):
         self.forms = []
         self.scripts = []
         self.inline_scripts = []
+        self.brand_candidates = []
         self.form = None
         self.script = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "link":
+            rel = attrs.get("rel", "").lower().split()
+            href = attrs.get("href")
+            if href and any(value in rel for value in ("icon", "shortcut", "apple-touch-icon")):
+                self.brand_candidates.append(("icon", href))
+        elif tag == "img":
+            source = attrs.get("src")
+            alt = attrs.get("alt", "").lower()
+            element_id = attrs.get("id", "").lower()
+            classes = attrs.get("class", "").lower()
+            if source and (
+                "logo" in alt or "brand" in alt
+                or "logo" in element_id or "brand" in element_id
+                or "logo" in classes or "brand" in classes
+            ):
+                self.brand_candidates.append(("logo", source))
         if tag == "a" and len(self.links) < 300:
             ajax_template = attrs.get("data-ajax-load-template")
             link = attrs.get("href")
@@ -233,7 +250,7 @@ def discover_site(
                    (urllib.parse.urljoin(base, "llms-full.txt"), 0)])
     result = {"seed": safe_url(seed), "pages": [], "logins": [], "external_auth": [],
               "external_links": [], "http_errors": [], "referenced_urls": [], "endpoints": [], "forms": [],
-              "errors": [], "requests": 0, "limited": False, "_candidate_urls": []}
+              "brand": None, "errors": [], "requests": 0, "limited": False, "_candidate_urls": []}
     visited = set()
     deadline = time.monotonic() + seconds
 
@@ -316,6 +333,16 @@ def discover_site(
                 continue
             if not 200 <= metadata["status"] < 300:
                 continue
+            if metadata["content_type"] in {
+                "image/png", "image/jpeg", "image/webp", "image/gif", "image/x-icon", "image/vnd.microsoft.icon",
+            }:
+                if len(body) <= 128 * 1024 and result["brand"] is None:
+                    result["brand"] = {
+                        "url": safe_url(url),
+                        "content_type": metadata["content_type"],
+                        "data": base64.b64encode(body).decode(),
+                    }
+                continue
             if parts.path.endswith("robots.txt"):
                 for line in body.decode("utf-8", errors="replace").splitlines():
                     if line.lower().startswith("sitemap:"):
@@ -349,6 +376,16 @@ def discover_site(
             elif metadata["content_type"] in {"text/html", "application/xhtml+xml"}:
                 parser = LoginPage()
                 parser.feed(body.decode("utf-8", errors="replace"))
+                candidates = sorted(
+                    parser.brand_candidates,
+                    key=lambda item: (
+                        0 if urllib.parse.urlsplit(item[1]).path.lower().endswith((".png", ".webp", ".jpg", ".jpeg", ".gif", ".ico"))
+                        else 1,
+                        0 if item[0] == "logo" else 1,
+                    ),
+                )
+                for _, candidate in reversed(candidates[:3]):
+                    enqueue(candidate, url, level + 1, priority=True)
                 for form in parser.forms:
                     record = form_record(url, form, allowed)
                     result["forms"].append(record)

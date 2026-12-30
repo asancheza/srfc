@@ -295,12 +295,14 @@ superficie con un informe DAST y exporta HTML, JSON, CSV de IP y PDF:
 
 ```sh
 python3 -m srfc export superficie/report.json --dast dast/report.json \
-  --verify verificacion/report.json -o informe-compartible
+  --verify verificacion/report.json --brand web/report.json -o informe-compartible
 ```
 
 La exportacion exige que ambos informes sean del mismo sitio. El PDF usa Chrome
 o Chromium local, mantiene todas las secciones visibles y no se publica ni se
-sube automaticamente. Usa `--no-pdf` si solo necesitas los formatos portables.
+sube automaticamente. `--brand` puede incorporar el logo/favicon raster (PNG,
+JPEG, WebP, GIF o ICO) descubierto en una ejecucion web; nunca incrusta SVG.
+Usa `--no-pdf` si solo necesitas los formatos portables.
 
 ## Que obtiene y que no
 

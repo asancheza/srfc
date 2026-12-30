@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from scripts.build_site import demo_report
-from srfc.report import merge_reports, render_pdf_html, save_reports
+from srfc.report import merge_brand, merge_reports, report_brand, render_pdf_html, save_reports
 
 
 class SiteTests(unittest.TestCase):
@@ -51,6 +51,30 @@ class SiteTests(unittest.TestCase):
         self.assertIn("Web and DAST findings", document)
         self.assertIn("background: #080d17", document)
         self.assertNotIn("data-web-screen", document)
+
+    def test_branding_uses_only_bounded_raster_data(self):
+        report = demo_report()
+        branding = {
+            "web": {"sites": [{
+                "brand": {
+                    "url": "https://app.example/logo.png",
+                    "content_type": "image/png",
+                    "data": "iVBORw0KGgoAAAANSUhEUg==",
+                },
+            }]},
+        }
+        branded = merge_brand(report, branding)
+        self.assertTrue(report_brand(branded)["data_uri"].startswith("data:image/png;base64,"))
+        document = render_pdf_html(branded)
+        self.assertIn("data:image/png;base64,", document)
+        self.assertIn("<h1>Acme</h1>", document)
+        bad = {"web": {"sites": [{"brand": {
+            "url": "https://app.example/logo.svg",
+            "content_type": "image/svg+xml",
+            "data": "PHN2Zz48c2NyaXB0Pg==",
+        }}]}}
+        with self.assertRaises(AssertionError):
+            self.assertIsNotNone(report_brand(bad))
 
     def test_pdf_ports_and_version_analysis_are_visible(self):
         report = demo_report()

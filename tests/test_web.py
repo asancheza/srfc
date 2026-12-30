@@ -70,6 +70,27 @@ class WebDiscoveryTests(unittest.TestCase):
         self.assertNotIn("secret-token", exported)
         self.assertNotIn("client_secret=hidden", exported)
 
+    def test_logo_candidates_are_safe_raster_assets_only(self):
+        home = "https://app.example/"
+        logo = b"\x89PNG\r\n\x1a\nfixture"
+        pages = {
+            home: (
+                b'<img id="navbar-logo" src="/brand.png"><link rel="icon" href="/favicon.ico">',
+                200, "text/html", None,
+            ),
+            "https://app.example/robots.txt": (b"", 404, "text/plain", None),
+            "https://app.example/sitemap.xml": (b"", 404, "application/xml", None),
+            "https://app.example/llms.txt": (b"", 404, "text/plain", None),
+            "https://app.example/llms-full.txt": (b"", 404, "text/plain", None),
+            "https://app.example/brand.png": (logo, 200, "image/png", None),
+            "https://app.example/favicon.ico": (b"icon", 200, "image/x-icon", None),
+        }
+        seen, fetch = fetch_factory(pages)
+        result = discover_site(home, fetch=fetch, max_pages=8, seconds=5)
+        self.assertIn("https://app.example/brand.png", seen)
+        self.assertEqual(result["brand"]["content_type"], "image/png")
+        self.assertIn(b"PNG", __import__("base64").b64decode(result["brand"]["data"]))
+
     def test_ajax_login_template_and_sitemap_index_are_prioritized(self):
         home = "https://shop.example/"
         pages = {

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import copy
+import re
 import shutil
 import subprocess
 import tempfile
@@ -49,6 +50,33 @@ def _public_host(value):
     return host[4:] if host.startswith("www.") else host
 
 
+def report_brand(report):
+    for site in (report.get("web") or {}).get("sites", []):
+        brand = site.get("brand") or {}
+        content_type = brand.get("content_type")
+        data = brand.get("data")
+        if (
+            content_type in {"image/png", "image/jpeg", "image/webp", "image/gif",
+                             "image/x-icon", "image/vnd.microsoft.icon"}
+            and isinstance(data, str)
+            and 0 < len(data) <= 174768
+            and re.fullmatch(r"[A-Za-z0-9+/=]+", data)
+        ):
+            return {
+                "url": brand.get("url"),
+                "data_uri": f"data:{content_type};base64,{data}",
+            }
+    return None
+
+
+def report_brand_name(report):
+    seeds = report.get("scope", {}).get("seeds") or []
+    if not seeds:
+        return ""
+    host = _public_host(seeds[0])
+    return host.split(".", 1)[0].replace("-", " ").title()
+
+
 def merge_reports(base: dict, additions: dict) -> dict:
     merged = copy.deepcopy(base)
     base_hosts = {_public_host(host) for host in merged.get("scope", {}).get("seeds", [])}
@@ -77,6 +105,43 @@ def merge_reports(base: dict, additions: dict) -> dict:
         additions.get("finished_at", ""),
     )
     return merged
+
+
+def merge_brand(report: dict, branding_report: dict) -> dict:
+    validated = report_brand(branding_report)
+    if not validated:
+        raise ValueError("Branding report does not contain a valid raster logo or icon")
+    brand = copy.deepcopy(next(
+        site["brand"]
+        for site in (branding_report.get("web") or {}).get("sites", [])
+        if site.get("brand")
+    ))
+    merged = copy.deepcopy(report)
+    sites = ((merged.get("web") or {}).get("sites") or [])
+    if sites:
+        sites[0]["brand"] = brand
+    else:
+        merged["web"] = {
+            "sites": [{
+                "seed": safe_brand_seed(merged),
+                "pages": [], "logins": [], "external_auth": [],
+                "external_links": [], "http_errors": [], "referenced_urls": [],
+                "endpoints": [], "forms": [], "brand": brand,
+                "errors": [], "requests": 0, "limited": True,
+            }],
+            "requests": 0, "javascript": False,
+        }
+    merged.setdefault("sources", []).append({
+        "type": "published_site_brand",
+        "status": "ok",
+        "url": brand.get("url"),
+    })
+    return merged
+
+
+def safe_brand_seed(report):
+    seeds = report.get("scope", {}).get("seeds") or ["unknown"]
+    return f"https://{seeds[0]}/"
 
 
 def export_pdf(html_path: Path, output_path: Path) -> None:
@@ -165,6 +230,8 @@ def _group_pdf_alerts(report):
 def render_pdf_html(report: dict) -> str:
     scope = report.get("scope", {})
     target = ", ".join(scope.get("seeds") or ["unknown"])
+    brand = report_brand(report)
+    brand_name = report_brand_name(report) if brand else ""
     generated = report.get("finished_at", "")
     summary = report.get("summary", {})
     prioritize_findings(report)
@@ -187,6 +254,7 @@ def render_pdf_html(report: dict) -> str:
     .muted { color: #8f9bb0; }
     .cover { height: 297mm; padding: 24mm 20mm 18mm; position: relative; border: 0; background: linear-gradient(145deg, #0b1424, #11142a 68%, #151124); break-after: page; }
     .brand { display: inline-flex; align-items: center; gap: 3mm; color: #fff; font-weight: 700; font-size: 15pt; }
+    .brand-logo { max-width: 52mm; max-height: 11mm; object-fit: contain; object-position: left center; }
     .brand-mark { width: 10mm; height: 10mm; display: inline-grid; place-items: center; border-radius: 2.5mm; background: #665de2; color: #fff; font: italic 20pt Georgia, serif; }
     .cover-main { margin-top: 42mm; }
     .cover-target { font: 14pt ui-monospace, SFMono-Regular, Menlo, monospace; color: #b8c1ff; word-break: break-word; }
@@ -475,9 +543,15 @@ def render_pdf_html(report: dict) -> str:
     return (
         '<!doctype html><html><head><meta charset="utf-8">'
         f"<title>srfc report / {escape(target)}</title><style>{styles}</style></head><body>"
-        f'<section class="cover"><div class="brand"><span class="brand-mark">s</span> srfc / SECURITY REPORT</div>'
+        f'<section class="cover"><div class="brand">'
+        + (
+            f'<img class="brand-logo" src="{escape(brand["data_uri"])}" alt="">'
+            if brand else
+            '<span class="brand-mark">s</span>'
+        )
+        + ' <span>SECURITY REPORT</span></div>'
         f'<div class="cover-main"><div class="kicker">External attack surface assessment</div>'
-        f'<h1>{escape(target)}</h1><div class="cover-target">{escape(scope.get("dast_target") or target)}</div>'
+        f'<h1>{escape(brand_name or target)}</h1><div class="cover-target">{escape(scope.get("dast_target") or target)}</div>'
         f'<p class="cover-note">Combined asset inventory, routing and DNS evidence, public web discovery, '
         f'and bounded OWASP ZAP observations. Scanner findings remain unverified until independently reproduced.</p></div>'
         f'<div class="cover-meta"><div><b>Generated</b><span>{escape(generated)}</span></div>'
@@ -548,6 +622,7 @@ def render_pdf_html(report: dict) -> str:
 
 
 def render_html(report: dict) -> str:
+    brand = report_brand(report)
     prioritize_findings(report)
     report["coverage"] = summarize_coverage(report)
     style = files("srfc").joinpath("report.css").read_text(encoding="utf-8")
@@ -1047,11 +1122,16 @@ def render_html(report: dict) -> str:
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
-        f"style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'; "
+        f"style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'; img-src data:; "
         'base-uri \'none\'; form-action \'none\'">'
         f'<title>srfc / {escape(target)}</title><style>{style}</style></head><body>'
-        '<aside class="sidebar"><a class="brand" href="#overview"><span class="brand-mark">s</span>'
-        'srfc<span class="brand-label">EXTERNAL SURFACE</span></a>'
+        '<aside class="sidebar"><a class="brand" href="#overview">'
+        + (
+            f'<img class="report-brand-logo" src="{escape(brand["data_uri"])}" alt="">'
+            if brand else
+            '<span class="brand-mark">s</span>srfc'
+        )
+        + '<span class="brand-label">EXTERNAL SURFACE</span></a>'
         '<div class="workspace"><span class="workspace-icon">S</span><div>Surface workspace'
         '<small>Local inventory</small></div><span class="muted">v1</span></div>'
         '<div class="nav-label">WORKSPACE</div><nav aria-label="Report navigation">'

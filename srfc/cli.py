@@ -12,7 +12,7 @@ from .cve import correlate_report
 from .compare import compare_reports
 from .enrich import build_ip_inventory, enrich_report
 from .nmap import enrich_services, find_nmap
-from .report import export_reports, merge_reports, save_reports
+from .report import export_reports, merge_brand, merge_reports, save_reports
 from .web import enrich_web, normalize_url
 
 RECON_LABELS = (
@@ -109,6 +109,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("report", type=Path, help="Base srfc report.json")
         parser.add_argument("--dast", type=Path, help="Optional DAST report.json to merge")
         parser.add_argument("--verify", type=Path, help="Optional manual verification report.json to merge")
+        parser.add_argument(
+            "--brand", type=Path,
+            help="Optional web-discovery report.json from which to embed the public raster logo",
+        )
         parser.add_argument("-o", "--output", type=Path, default=Path("srfc-export"))
         parser.add_argument("--no-pdf", action="store_true", help="Skip Chrome/Chromium PDF export")
         args = parser.parse_args(argv[1:])
@@ -120,6 +124,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.verify:
                 additions = json.loads(args.verify.read_text(encoding="utf-8"))
                 base = merge_reports(base, additions)
+            if args.brand:
+                branding = json.loads(args.brand.read_text(encoding="utf-8"))
+                base = merge_brand(base, branding)
             export_reports(base, args.output, include_pdf=not args.no_pdf)
         except (OSError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
             parser.error(str(exc))
