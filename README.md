@@ -28,6 +28,28 @@ python3 -m srfc your-domain.example --active --authorized \
 puertos TCP comunes, autoriza activos en los subdominios resueltos y mantiene
 Nmap acotado a endpoints abiertos. No sustituye un escaneo completo de puertos:
 usa una superficie representativa para reducir ruido y carga.sh
+
+Para correlacionar versiones de paquetes con OSV:
+
+```sh
+python3 -m srfc your-domain.example --active --authorized \
+  --recon-wide --nmap --cve -o report
+```
+
+`--cve` solo consulta productos para los que srfc puede construir una identidad
+segura de paquete/ecosistema. Actualmente admite OpenSSH con revisiones Ubuntu
+Jammy inferidas del banner. Cada resultado conserva `package_version_match`,
+severidad del feed, referencia y aplicabilidad de componente. Un match no es
+una vulnerabilidad explotable ni sustituye una comprobacion local del paquete.
+
+Cada informe guarda `coverage` para red, web, DAST, verificacion y CVE, y puntua
+hallazgos DAST en 0-100 segun riesgo, confianza y ocurrencias. Compara dos
+ejecuciones con:
+
+```sh
+python3 -m srfc compare anterior/report.json nuevo/report.json \
+  -o comparacion.json
+```sh
 python3 -m srfc --help
 python3 -m srfc --version
 python3 -m srfc tu-dominio.com -o informe

@@ -8,6 +8,8 @@ from pathlib import Path
 from . import __version__
 from .company import company_context
 from .core import inventory, is_ip, normalize_host
+from .cve import correlate_report
+from .compare import compare_reports
 from .enrich import build_ip_inventory, enrich_report
 from .nmap import enrich_services, find_nmap
 from .report import export_reports, merge_reports, save_reports
@@ -56,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--active", action="store_true", help="Enable TCP and HTTP/TLS checks")
     parser.add_argument("--authorized", action="store_true", help="Confirm permission for active checks")
     parser.add_argument("--nmap", action="store_true", help="Use optional Nmap version-light identification on authorized TCP endpoints found open")
+    parser.add_argument(
+        "--cve", action="store_true",
+        help="Correlate exact supported package fingerprints with OSV (requires internet and --nmap)",
+    )
     parser.add_argument("--nmap-timeout", type=float, default=60, help="Nmap host timeout per batch, 1-600 seconds (default: 60; process grace: 5)")
     parser.add_argument("--include-discovered", action="store_true", help="Explicitly authorize active checks of discovered subdomains too")
     parser.add_argument(
@@ -123,6 +129,32 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_pdf:
             print(f"PDF: {args.output / 'report.pdf'}")
         return 0
+    if argv and argv[0] == "compare":
+        parser = argparse.ArgumentParser(
+            prog="srfc compare",
+            description="Compare two srfc reports and classify new, resolved, and changed evidence.",
+        )
+        parser.add_argument("old", type=Path, help="Baseline report.json")
+        parser.add_argument("new", type=Path, help="New report.json")
+        parser.add_argument("-o", "--output", type=Path, default=Path("srfc-comparison.json"))
+        args = parser.parse_args(argv[1:])
+        try:
+            old = json.loads(args.old.read_text(encoding="utf-8"))
+            new = json.loads(args.new.read_text(encoding="utf-8"))
+            comparison = compare_reports(old, new)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            atomic = args.output.with_suffix(args.output.suffix + ".tmp")
+            atomic.write_text(json.dumps(comparison, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            atomic.replace(args.output)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            parser.error(str(exc))
+        print(f"JSON: {args.output}")
+        print(
+            f"New: {len(comparison['findings']['new'])}; "
+            f"resolved: {len(comparison['findings']['resolved'])}; "
+            f"unchanged: {len(comparison['findings']['unchanged'])}"
+        )
+        return 0
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.active and not args.authorized:
@@ -135,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--recon-wide cannot be combined with --wordlist; it already supplies a built-in profile")
     if args.nmap and not args.active:
         parser.error("--nmap requires --active --authorized")
+    if args.cve and not args.nmap:
+        parser.error("--cve requires --nmap because it correlates probed package versions")
     if args.web and not args.active:
         parser.error("--web requires --active --authorized")
     if args.web_url and not args.web:
@@ -200,6 +234,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         if nmap_executable:
             enrich_services(report, nmap_executable, args.nmap_timeout, progress)
+        if args.cve:
+            progress("Correlating versioned package fingerprints with OSV")
+            correlate_report(report, args.timeout)
         report["scope"]["public_enrichment"] = False
         report["dns_records"] = []
         report["ip_inventory"] = build_ip_inventory(report)

@@ -14,6 +14,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from . import __version__
+from .coverage import prioritize_findings, summarize_coverage
 from .enrich import DNS_TYPES, build_ip_inventory
 
 
@@ -166,6 +167,9 @@ def render_pdf_html(report: dict) -> str:
     target = ", ".join(scope.get("seeds") or ["unknown"])
     generated = report.get("finished_at", "")
     summary = report.get("summary", {})
+    prioritize_findings(report)
+    coverage = report.get("coverage") or summarize_coverage(report)
+    report["coverage"] = coverage
     inventory = report.get("ip_inventory", build_ip_inventory(report))
     dns_types = {number: name for name, number in DNS_TYPES.items()}
     styles = """
@@ -346,6 +350,20 @@ def render_pdf_html(report: dict) -> str:
         ]
         for source in report.get("sources", [])
     ]
+    cve_rows = []
+    for package in report.get("vulnerabilities", []):
+        for finding in package.get("vulnerabilities", []):
+            cve_rows.append([
+                escape(
+                    f'{package.get("asset", "")}:{package.get("port", "")} '
+                    f'{package.get("product", "")} {package.get("package_version", "")}'
+                ),
+                escape(", ".join(finding.get("cves") or []) or finding.get("id", "")),
+                escape(finding.get("severity", "Unknown")),
+                escape(finding.get("classification", "package_version_match")),
+                escape(finding.get("applicability", "requires_review")),
+                escape(finding.get("summary", "")),
+            ])
     web = report.get("web") or {}
     sites = web.get("sites") or []
     web_rows = []
@@ -391,8 +409,10 @@ def render_pdf_html(report: dict) -> str:
             f'<div><h3>{escape(item.get("name", "Scanner alert"))}</h3>'
             f'<div class="muted mono">{escape(item.get("rule_id", ""))} · {escape(item.get("category", ""))}</div></div>'
             f'<span class="{risk_class}">{escape(item.get("risk", "Unknown"))}</span>'
-            f'<span class="badge">{escape(item.get("occurrences", 1))} occurrence(s)</span></div>'
+            f'<span class="badge">{escape(item.get("priority_score", "not scored"))}/100 priority · '
+            f'{escape(item.get("occurrences", 1))} occurrence(s)</span></div>'
             f'<p class="muted">Confidence: {escape(item.get("confidence", "Unknown"))}. '
+            f'Status: {escape(item.get("finding_status", "unverified"))}. '
             f'Classification: unverified scanner alert.</p>'
             f'<div class="fix"><b>Recommended remediation</b><br>'
             f'{escape(item.get("remediation") or "Reproduce manually and apply the minimum safe fix.")}</div>'
@@ -467,8 +487,16 @@ def render_pdf_html(report: dict) -> str:
         f'<span class="badge">POINT-IN-TIME</span></div><div class="cards">{cards}</div>'
         f'<div class="note"><b>Assessment boundary.</b> The report records observed and unverified evidence. '
         f'No scanner alert is a confirmed vulnerability unless an independent reproduction is performed.</div>'
-        f'<div class="two-col"><div class="panel"><h3>Warnings</h3><ul>{_pdf_list(warnings) or "<li>None recorded.</li>"}</ul></div>'
-        f'<div class="panel"><h3>Limitations</h3><ul>{_pdf_list(limitations)}</ul></div></div></section>'
+        f'<div class="two-col"><div class="panel"><h3>Coverage</h3><ul>'
+        f'<li>Network: {coverage["network"]["services_identified"]}/{coverage["network"]["endpoints_open"]} open services identified; '
+        f'{coverage["network"]["versions_observed"]} versioned.</li>'
+        f'<li>Web: {coverage["web"]["pages_observed"]} pages, {coverage["web"]["forms_observed"]} forms, '
+        f'{coverage["web"]["javascript_endpoints"]} JS endpoints.</li>'
+        f'<li>DAST: {coverage["dast"]["status"]}, {coverage["dast"]["active_rules"]} active rules, '
+        f'{coverage["dast"]["active_alerts"]} active and {coverage["dast"]["passive_alerts"]} passive grouped alerts.</li>'
+        f'<li>Verification: {coverage["verification"]["status"]}, {coverage["verification"]["paths"]} paths, '
+        f'{coverage["verification"]["reproduced_issues"]} reproduced issue classes.</li></ul></div>'
+        f'<div class="panel"><h3>Warnings & limitations</h3><ul>{_pdf_list(warnings + limitations) or "<li>None recorded.</li>"}</ul></div></div></section>'
         f'<section class="section page-section"><div class="section-head"><h2>Assets and IP inventory</h2>'
         f'<span class="badge">{len(asset_rows)} assets · {len(ip_rows)} addresses</span></div>'
         + _pdf_table(["Host", "Addresses", "Open services", "Sources"], asset_rows)
@@ -486,6 +514,13 @@ def render_pdf_html(report: dict) -> str:
         f'<span class="badge">{len(dns_rows)} DNS rows</span></div>'
         + _pdf_table(["Host", "Type", "Value", "TTL"], dns_rows)
         + _pdf_table(["Type", "Target", "Status", "Source"], source_rows)
+        + (
+            _pdf_table(
+                ["Package", "CVE", "Severity", "Classification", "Applicability", "Summary"],
+                cve_rows,
+            )
+            if cve_rows else ""
+        )
         + '</section>'
         f'<section class="section page-section"><div class="section-head"><h2>Web discovery</h2>'
         f'<span class="badge">{len(web_rows)} pages · {len(form_rows)} forms · {len(web_endpoint_rows)} endpoints</span></div>'
@@ -513,6 +548,8 @@ def render_pdf_html(report: dict) -> str:
 
 
 def render_html(report: dict) -> str:
+    prioritize_findings(report)
+    report["coverage"] = summarize_coverage(report)
     style = files("srfc").joinpath("report.css").read_text(encoding="utf-8")
     script = files("srfc").joinpath("report.js").read_text(encoding="utf-8")
     script_hash = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
@@ -730,6 +767,28 @@ def render_html(report: dict) -> str:
             )
             + '</section>'
         )
+    cve_rows = "".join(
+        f'<tr><td>{escape(package.get("product"))} {escape(package.get("package_version"))}</td>'
+        f'<td class="mono">{escape(package.get("asset"))}:{escape(package.get("port"))}</td>'
+        f'<td>{escape(", ".join(finding.get("cves") or []) or finding.get("id", ""))}</td>'
+        f'<td>{escape(finding.get("severity", "Unknown"))}</td>'
+        f'<td>{escape(finding.get("classification", "package_version_match"))}</td>'
+        f'<td>{escape(finding.get("applicability", "requires_review"))}</td>'
+        f'<td>{escape(finding.get("summary", ""))}</td></tr>'
+        for package in report.get("vulnerabilities", [])
+        for finding in package.get("vulnerabilities", [])
+    )
+    cve_html = ""
+    if cve_rows:
+        cve_html = (
+            '<section class="info-panel" id="vulnerabilities"><div class="panel-heading">'
+            '<h2>Package / CVE correlation</h2><span class="subtle">EXACT VERSION MATCH</span></div>'
+            '<p class="panel-note">OSV package-version matches require local package confirmation and do not establish exploitability.</p>'
+            '<div class="table-wrap"><table><thead><tr><th>PACKAGE</th><th>ENDPOINT</th><th>CVE</th>'
+            '<th>SEVERITY</th><th>CLASSIFICATION</th><th>APPLICABILITY</th><th>SUMMARY</th></tr></thead><tbody>'
+            + cve_rows
+            + '</tbody></table></div></section>'
+        )
     web_html = ""
     if report.get("web") or report.get("dast"):
         page_rows = []
@@ -809,6 +868,8 @@ def render_html(report: dict) -> str:
             f'<p>{escape(item.get("remediation") or "Independently validate and remediate.")}</p>'
             f'<small>Autoremediation: not applied — '
             f'{escape(item.get("autoremediation", {}).get("reason") or "manual review required")}</small>'
+            f'<small>Priority {escape(item.get("priority_score", "not scored"))}/100 · '
+            f'status {escape(item.get("finding_status", "unverified"))}</small>'
             f'<details><summary>Sample and affected URLs</summary>'
             f'<p class="mono">{escape(item["request"]["url"])}</p>'
             + "".join(
@@ -1000,6 +1061,7 @@ def render_html(report: dict) -> str:
         '<a class="nav-item" href="#dns-records"><span class="nav-icon">@</span>DNS records</a>'
         + ('<a class="nav-item" href="#company"><span class="nav-icon">C</span>Organization &amp; contacts</a>' if company else "")
         + ('<a class="nav-item" href="#web"><span class="nav-icon">W</span>Web &amp; DAST</a>' if web_html else "")
+        + ('<a class="nav-item" href="#vulnerabilities"><span class="nav-icon">!</span>CVE correlation</a>' if cve_html else "")
         + ('<a class="nav-item" href="#verification"><span class="nav-icon">V</span>Manual verification</a>' if verification_html else "")
         +
         '<a class="nav-item" href="#sources"><span class="nav-icon">~</span>Discovery sources</a>'
@@ -1068,6 +1130,7 @@ def render_html(report: dict) -> str:
         + ("".join(dns_rows) or '<tr><td colspan="4">No supplemental DNS records collected. See source status.</td></tr>')
         + '</tbody></table></div></section>'
         + company_html
+        + cve_html
         + web_html
         + verification_html
         +
@@ -1106,6 +1169,8 @@ def atomic_write(path: Path, text: str) -> None:
 
 
 def save_reports(report: dict, directory: Path) -> None:
+    prioritize_findings(report)
+    report["coverage"] = summarize_coverage(report)
     directory.mkdir(parents=True, exist_ok=True)
     atomic_write(directory / "report.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     atomic_write(directory / "report.html", render_html(report))
