@@ -50,6 +50,34 @@ ejecuciones con:
 python3 -m srfc compare anterior/report.json nuevo/report.json \
   -o comparacion.json
 ```sh
+
+También puedes importar inventario autorizado y hallazgos de otras herramientas:
+
+```sh
+python3 -m srfc import report.json \
+  --cloud aws cloud-inventory.json \
+  --sbom sbom.cdx.json \
+  --findings zap zap-report.json \
+  --findings nuclei nuclei.jsonl \
+  --findings snyk snyk.json \
+  --findings blackduck blackduck.json \
+  -o informe-integrado
+```
+
+El importador acepta SBOM CycloneDX/SPDX y normaliza hallazgos de ZAP, Nuclei,
+Snyk y Black Duck. `--cloud` mantiene proveedor, cuenta, región, tipo, imagen,
+endpoints públicos y tags. Es inventario declarado: no consulta credenciales
+cloud ni ejecuta cambios.
+
+Para ownership:
+
+```sh
+python3 -m srfc compare anterior/report.json nuevo/report.json \
+  --ownership owners.json -o comparacion.json
+```
+
+`owners.json` puede contener `{"sources":{"snyk":"team-app"},
+"targets":{"https://api.example/":"team-api"},"exact":{"SNYK-123":"user"}}`.sh
 python3 -m srfc --help
 python3 -m srfc --version
 python3 -m srfc tu-dominio.com -o informe

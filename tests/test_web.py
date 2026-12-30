@@ -91,6 +91,39 @@ class WebDiscoveryTests(unittest.TestCase):
         self.assertEqual(result["brand"]["content_type"], "image/png")
         self.assertIn(b"PNG", __import__("base64").b64decode(result["brand"]["data"]))
 
+    def test_openapi_paths_are_recorded_without_submitting_post(self):
+        home = "https://api.example/"
+        pages = {
+            home: (b"<html>api</html>", 200, "text/html", None),
+            "https://api.example/robots.txt": (b"", 404, "text/plain", None),
+            "https://api.example/sitemap.xml": (b"", 404, "application/xml", None),
+            "https://api.example/llms.txt": (b"", 404, "text/plain", None),
+            "https://api.example/llms-full.txt": (b"", 404, "text/plain", None),
+            "https://api.example/openapi.json": (
+                json.dumps({
+                    "openapi": "3.0.0",
+                    "paths": {
+                        "/items": {"get": {}, "post": {}},
+                        "/users/{id}": {"delete": {}},
+                    },
+                }).encode(),
+                200, "application/json", None,
+            ),
+            "https://api.example/swagger.json": (b"", 404, "application/json", None),
+            "https://api.example/graphql": (b"", 404, "application/json", None),
+            "https://api.example/items": (b"[]", 200, "application/json", None),
+        }
+        seen, fetch = fetch_factory(pages)
+        result = discover_site(home, fetch=fetch, max_pages=12, seconds=5)
+        endpoints = result["endpoints"]
+        self.assertTrue(any(
+            endpoint["url"] == "https://api.example/items" and endpoint["method"] == "POST"
+            for endpoint in endpoints
+        ))
+        self.assertTrue(any(endpoint["method"] == "DELETE" for endpoint in endpoints))
+        self.assertIn("https://api.example/items", seen)
+        self.assertNotIn("https://api.example/users/%7Bid%7D", seen)
+
     def test_ajax_login_template_and_sitemap_index_are_prioritized(self):
         home = "https://shop.example/"
         pages = {

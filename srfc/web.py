@@ -247,7 +247,10 @@ def discover_site(
     queue = deque([(seed, 0), (urllib.parse.urljoin(base, "robots.txt"), 0),
                    (urllib.parse.urljoin(base, "sitemap.xml"), 0),
                    (urllib.parse.urljoin(base, "llms.txt"), 0),
-                   (urllib.parse.urljoin(base, "llms-full.txt"), 0)])
+                   (urllib.parse.urljoin(base, "llms-full.txt"), 0),
+                   (urllib.parse.urljoin(base, "openapi.json"), 0),
+                   (urllib.parse.urljoin(base, "swagger.json"), 0),
+                   (urllib.parse.urljoin(base, "graphql"), 0)])
     result = {"seed": safe_url(seed), "pages": [], "logins": [], "external_auth": [],
               "external_links": [], "http_errors": [], "referenced_urls": [], "endpoints": [], "forms": [],
               "brand": None, "errors": [], "requests": 0, "limited": False, "_candidate_urls": []}
@@ -342,6 +345,45 @@ def discover_site(
                         "content_type": metadata["content_type"],
                         "data": base64.b64encode(body).decode(),
                     }
+                continue
+            if "json" in metadata["content_type"]:
+                try:
+                    api_document = json.loads(body.decode("utf-8", errors="strict"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    api_document = None
+                if isinstance(api_document, dict):
+                    spec_paths = api_document.get("paths")
+                    if isinstance(spec_paths, dict) and (
+                        api_document.get("openapi") or api_document.get("swagger")
+                    ):
+                        for raw_path, methods in list(spec_paths.items())[:500]:
+                            if not isinstance(raw_path, str) or not isinstance(methods, dict):
+                                continue
+                            for method in methods:
+                                if method.lower() not in {"get", "post", "put", "patch", "delete", "options", "head"}:
+                                    continue
+                                endpoint_url = normalize_url(urllib.parse.urljoin(url, raw_path))
+                                if origin(endpoint_url) not in allowed:
+                                    continue
+                                endpoint = {
+                                    "url": safe_url(endpoint_url), "method": method.upper(),
+                                    "source": safe_url(url), "kind": "openapi",
+                                }
+                                if endpoint not in result["endpoints"] and len(result["endpoints"]) < 1000:
+                                    result["endpoints"].append(endpoint)
+                                    if method.lower() == "get":
+                                        enqueue(endpoint_url, url, level + 1, priority=True)
+                    graphql_schema = (
+                        ((api_document.get("data") or {}).get("__schema"))
+                        if isinstance(api_document.get("data"), dict) else None
+                    )
+                    if graphql_schema:
+                        endpoint = {
+                            "url": safe_url(url), "method": "GET",
+                            "source": safe_url(url), "kind": "graphql_schema",
+                        }
+                        if endpoint not in result["endpoints"]:
+                            result["endpoints"].append(endpoint)
                 continue
             if parts.path.endswith("robots.txt"):
                 for line in body.decode("utf-8", errors="replace").splitlines():

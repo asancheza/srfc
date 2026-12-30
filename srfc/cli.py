@@ -9,7 +9,11 @@ from . import __version__
 from .company import company_context
 from .core import inventory, is_ip, normalize_host
 from .cve import correlate_report
-from .compare import compare_reports
+from .fingerprint import enrich_fingerprints
+from .inventory_import import merge_inventory
+from .normalize import merge_imported_findings
+from .risk import enrich_findings, prioritize_cves
+from .compare import apply_ownership, compare_reports
 from .enrich import build_ip_inventory, enrich_report
 from .nmap import enrich_services, find_nmap
 from .report import export_reports, merge_brand, merge_reports, save_reports
@@ -143,11 +147,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         parser.add_argument("old", type=Path, help="Baseline report.json")
         parser.add_argument("new", type=Path, help="New report.json")
+        parser.add_argument("--ownership", type=Path, help="Optional JSON owner mapping for findings")
         parser.add_argument("-o", "--output", type=Path, default=Path("srfc-comparison.json"))
         args = parser.parse_args(argv[1:])
         try:
             old = json.loads(args.old.read_text(encoding="utf-8"))
             new = json.loads(args.new.read_text(encoding="utf-8"))
+            if args.ownership:
+                apply_ownership(old, args.ownership)
+                apply_ownership(new, args.ownership)
             comparison = compare_reports(old, new)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             atomic = args.output.with_suffix(args.output.suffix + ".tmp")
@@ -161,6 +169,28 @@ def main(argv: list[str] | None = None) -> int:
             f"resolved: {len(comparison['findings']['resolved'])}; "
             f"unchanged: {len(comparison['findings']['unchanged'])}"
         )
+        return 0
+    if argv and argv[0] == "import":
+        parser = argparse.ArgumentParser(
+            prog="srfc import",
+            description="Import cloud/container inventory, SBOMs, and scanner findings.",
+        )
+        parser.add_argument("report", type=Path, help="Base srfc report.json")
+        parser.add_argument("--cloud", action="append", nargs=2, metavar=("PROVIDER", "PATH"), default=[])
+        parser.add_argument("--sbom", action="append", type=Path, default=[])
+        parser.add_argument("--findings", action="append", nargs=2, metavar=("SOURCE", "PATH"), default=[])
+        parser.add_argument("-o", "--output", type=Path, default=Path("srfc-imported"))
+        args = parser.parse_args(argv[1:])
+        try:
+            report = json.loads(args.report.read_text(encoding="utf-8"))
+            cloud = [(path, provider) for provider, path in args.cloud]
+            merge_inventory(report, cloud_paths=cloud, sbom_paths=args.sbom)
+            merge_imported_findings(report, [(source, path) for source, path in args.findings])
+            export_reports(report, args.output, include_pdf=True)
+        except (OSError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
+            parser.error(str(exc))
+        print(f"JSON: {args.output / 'report.json'}")
+        print(f"PDF: {args.output / 'report.pdf'}")
         return 0
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -241,9 +271,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         if nmap_executable:
             enrich_services(report, nmap_executable, args.nmap_timeout, progress)
+        enrich_fingerprints(report)
         if args.cve:
             progress("Correlating versioned package fingerprints with OSV")
             correlate_report(report, args.timeout)
+            progress("Enriching CVE matches with CISA KEV and FIRST EPSS")
+            try:
+                enrich_findings(report, args.timeout)
+                prioritize_cves(report)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                report["warnings"].append(f"Risk feed enrichment failed: {exc}")
         report["scope"]["public_enrichment"] = False
         report["dns_records"] = []
         report["ip_inventory"] = build_ip_inventory(report)

@@ -45,6 +45,66 @@ def resource_graph(report: dict, pdf: bool = False) -> str:
         for check in asset.get("checks", [])
         if check.get("state") == "open"
     ))
+    evidence_nodes = []
+    for query in report.get("dns_records", []):
+        for record in query.get("records", [])[:4]:
+            evidence_nodes.append((
+                "dns", f"{query.get('host')}:{record.get('type')}", str(record.get("data", "")),
+            ))
+    for asset in assets:
+        for check in asset.get("checks", []):
+            certificate = ((check.get("http") or {}).get("tls") or {}).get("certificate") or {}
+            if certificate:
+                evidence_nodes.append((
+                    "certificate", f"{asset['host']}:{check.get('port')}",
+                    (certificate.get("notAfter") or "TLS certificate"),
+                ))
+                break
+    for technology in (report.get("technology_inventory") or [])[:16]:
+        evidence_nodes.append((
+            "technology", technology.get("name") or "technology",
+            technology.get("version") or technology.get("evidence") or "",
+        ))
+    for resource in (report.get("cloud_inventory") or [])[:20]:
+        evidence_nodes.append((
+            "cloud", f"{resource.get('provider')}:{resource.get('type')}:{resource.get('name')}",
+            resource.get("region") or resource.get("account") or "",
+        ))
+    evidence_nodes = list(dict.fromkeys(evidence_nodes))[:28]
+    finding_nodes = []
+    for alert in (report.get("dast") or {}).get("alerts", [])[:14]:
+        finding_nodes.append((
+            "finding", alert.get("rule_id") or alert.get("id") or alert.get("name"),
+            alert.get("name") or "Scanner alert",
+        ))
+    for package in (report.get("vulnerabilities") or [])[:6]:
+        for vulnerability in package.get("vulnerabilities", [])[:4]:
+            finding_nodes.append((
+                "finding", vulnerability.get("id"), vulnerability.get("summary") or "",
+            ))
+    for finding in (report.get("imported_findings") or [])[:18]:
+        finding_nodes.append((
+            "finding", finding.get("external_id") or finding.get("id"), finding.get("title") or "",
+        ))
+    finding_nodes = list(dict.fromkeys(finding_nodes))[:18]
+    host_nodes = host_nodes[:16]
+    ip_nodes = ip_nodes[:12]
+    service_nodes = service_nodes[:32]
+    allowed = (
+        {"seed:" + seed for seed in seed_nodes}
+        | {"host:" + host for host in host_nodes}
+        | {"ip:" + address for address in ip_nodes}
+        | {
+            f"service:{address}:{port}:{protocol}"
+            for address, port, protocol in service_nodes
+        }
+        | {
+            f"{kind}:{identifier}" for kind, identifier, _ in evidence_nodes
+        }
+        | {
+            f"finding:{identifier}" for _, identifier, _ in finding_nodes
+        }
+    )
     for host in host_nodes:
         for seed in seed_nodes:
             if host == seed or host.endswith("." + seed):
@@ -62,25 +122,64 @@ def resource_graph(report: dict, pdf: bool = False) -> str:
             )
             service_id = f"service:{key[0]}:{key[1]}:{key[2]}"
             edges.append(("ip:" + check.get("address", ""), service_id, "open"))
+        for query in report.get("dns_records", []):
+            if query.get("host") == asset["host"] or query.get("host", "").endswith("." + asset["host"]):
+                for record in query.get("records", [])[:4]:
+                    key = f"dns:{query.get('host')}:{record.get('type')}"
+                    edges.append(("host:" + asset["host"], key, "evidence"))
+        for check in asset.get("checks", []):
+            certificate = ((check.get("http") or {}).get("tls") or {}).get("certificate") or {}
+            if certificate:
+                edges.append((
+                    "host:" + asset["host"],
+                    f"certificate:{asset['host']}:{check.get('port')}",
+                    "evidence",
+                ))
+    for technology in (report.get("technology_inventory") or []):
+        for asset in technology.get("assets", []):
+            if f"host:{asset}" in allowed:
+                edges.append(("host:" + asset, "technology:" + str(technology.get("name") or "technology"), "observed"))
+    for resource in (report.get("cloud_inventory") or []):
+        for endpoint in resource.get("public_endpoints", []):
+            for host in host_nodes:
+                if host in str(endpoint):
+                    edges.append((
+                        "host:" + host,
+                        f"cloud:{resource.get('provider')}:{resource.get('type')}:{resource.get('name')}",
+                        "evidence",
+                    ))
+    for finding in (report.get("dast") or {}).get("alerts", [])[:14]:
+        url = (finding.get("request") or {}).get("url", "")
+        for host in host_nodes:
+            if host in url:
+                edges.append(("host:" + host, "finding:" + str(finding.get("rule_id") or finding.get("id") or finding.get("name")), "finding"))
+                break
+    for package in (report.get("vulnerabilities") or []):
+        host = package.get("asset")
+        for vulnerability in package.get("vulnerabilities", [])[:4]:
+            edges.append((
+                "host:" + str(host), "finding:" + str(vulnerability.get("id")), "finding",
+            ))
+    for imported in (report.get("imported_findings") or [])[:18]:
+        target = str(imported.get("target") or "")
+        for host in host_nodes:
+            if host in target:
+                edges.append((
+                    "host:" + host,
+                    "finding:" + str(imported.get("external_id") or imported.get("id")),
+                    "finding",
+                ))
+                break
 
-    host_nodes = host_nodes[:16]
-    ip_nodes = ip_nodes[:12]
-    service_nodes = service_nodes[:32]
-    allowed = (
-        {"seed:" + seed for seed in seed_nodes}
-        | {"host:" + host for host in host_nodes}
-        | {"ip:" + address for address in ip_nodes}
-        | {
-            f"service:{address}:{port}:{protocol}"
-            for address, port, protocol in service_nodes
-        }
-    )
     edges = [
         edge for edge in edges
         if edge[0] in allowed and edge[1] in allowed
     ]
-    width = 980
-    max_rows = max(len(seed_nodes), len(host_nodes), len(ip_nodes), len(service_nodes), 1)
+    width = 1380
+    max_rows = max(
+        len(seed_nodes), len(host_nodes), len(ip_nodes), len(service_nodes),
+        len(evidence_nodes), len(finding_nodes), 1,
+    )
     height = max(310, 62 + max_rows * 46)
     positions = {}
     columns = [
@@ -88,6 +187,8 @@ def resource_graph(report: dict, pdf: bool = False) -> str:
         ("host", host_nodes, 250, 190),
         ("ip", ip_nodes, 510, 170),
         ("service", service_nodes, 730, 230),
+        ("evidence", evidence_nodes, 980, 190),
+        ("finding", finding_nodes, 1190, 170),
     ]
     for kind, values, x, node_width in columns:
         count = len(values)
@@ -99,6 +200,14 @@ def resource_graph(report: dict, pdf: bool = False) -> str:
                 node_id = f"service:{address}:{port}:{protocol}"
                 label = f"{protocol.upper()} {port}"
                 detail = address
+            elif kind == "evidence":
+                evidence_kind, identifier, detail = value
+                node_id = f"{evidence_kind}:{identifier}"
+                label = f"{evidence_kind.upper()}: {identifier}"
+            elif kind == "finding":
+                _, identifier, detail = value
+                node_id = f"finding:{identifier}"
+                label = identifier
             else:
                 node_id = f"{kind}:{value}"
                 label = value
@@ -134,7 +243,8 @@ def resource_graph(report: dict, pdf: bool = False) -> str:
     return (
         f'<div class="resource-graph{" pdf" if pdf else ""}">'
         f'<div class="graph-header"><h3>{escape(title)}</h3>'
-        f'<span>{len(host_nodes)} hosts · {len(ip_nodes)} IPs · {len(service_nodes)} open services</span></div>'
+        f'<span>{len(host_nodes)} hosts · {len(ip_nodes)} IPs · {len(service_nodes)} services · '
+        f'{len(evidence_nodes)} evidence · {len(finding_nodes)} findings</span></div>'
         f'<div class="graph-viewport"><svg viewBox="0 0 {width} {height}" role="img" '
         f'aria-label="Graph of domains, hosts, public addresses, and open services">'
         '<defs><marker id="graph-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">'
@@ -144,6 +254,7 @@ def resource_graph(report: dict, pdf: bool = False) -> str:
         + '</svg></div><div class="graph-legend">'
         '<span><i class="seed"></i>Scope</span><span><i class="host"></i>Resolved host</span>'
         '<span><i class="ip"></i>Public IP</span><span><i class="service"></i>Open service</span>'
+        '<span><i class="evidence"></i>Evidence</span><span><i class="finding"></i>Finding</span>'
         '</div></div>'
     )
 
@@ -433,6 +544,8 @@ def render_pdf_html(report: dict) -> str:
     .resource-graph .graph-node.host rect { fill: #171f31; stroke: #345078; }
     .resource-graph .graph-node.ip rect { fill: #18271f; stroke: #37684e; }
     .resource-graph .graph-node.service rect { fill: #232017; stroke: #65583a; }
+    .resource-graph .graph-node.evidence rect { fill: #241a2b; stroke: #654978; }
+    .resource-graph .graph-node.finding rect { fill: #2a1b1b; stroke: #754a4a; }
     .resource-graph .graph-title { fill: #e5e7ee; font: 8.2px ui-monospace, monospace; }
     .resource-graph .graph-detail { fill: #8791a6; font: 6.3px ui-monospace, monospace; }
     .resource-graph .graph-legend { display: none; }
@@ -572,6 +685,41 @@ def render_pdf_html(report: dict) -> str:
                 escape(finding.get("applicability", "requires_review")),
                 escape(finding.get("summary", "")),
             ])
+    cloud_rows = [
+        [
+            escape(item.get("provider", "")),
+            escape(item.get("account", "")),
+            escape(item.get("region", "")),
+            escape(item.get("type", "")),
+            escape(item.get("name") or item.get("id") or ""),
+            escape(", ".join(item.get("public_endpoints", []))),
+            escape(item.get("image", "")),
+        ]
+        for item in report.get("cloud_inventory", [])
+    ]
+    sbom_rows = [
+        [
+            escape(sbom.get("format", "")),
+            escape(component.get("name", "")),
+            escape(component.get("version", "")),
+            escape(component.get("type", "")),
+            f'<span class="mono">{escape(component.get("purl", ""))}</span>',
+            escape(", ".join(component.get("licenses") or [])),
+        ]
+        for sbom in report.get("sboms", [])
+        for component in sbom.get("components", [])
+    ][:500]
+    imported_rows = [
+        [
+            escape(item.get("source", "")),
+            escape(item.get("external_id", "")),
+            escape(item.get("title", "")),
+            escape(item.get("severity", "")),
+            escape(item.get("target", "")),
+            escape(item.get("owner") or "Unassigned"),
+        ]
+        for item in report.get("imported_findings", [])
+    ]
     web = report.get("web") or {}
     sites = web.get("sites") or []
     web_rows = []
@@ -737,7 +885,31 @@ def render_pdf_html(report: dict) -> str:
             if cve_rows else ""
         )
         + '</section>'
-        f'<section class="section page-section"><div class="section-head"><h2>Web discovery</h2>'
+        + (
+            '<section class="section page-section"><div class="section-head"><h2>Cloud, containers and SBOM</h2>'
+            f'<span class="badge">{len(cloud_rows)} resources · {len(sbom_rows)} components</span></div>'
+            + _pdf_table(
+                ["Provider", "Account", "Region", "Type", "Name / ID", "Public endpoints", "Image"],
+                cloud_rows,
+            )
+            + _pdf_table(
+                ["Format", "Component", "Version", "Type", "PURL", "Licenses"],
+                sbom_rows,
+            )
+            + '</section>'
+            if cloud_rows or sbom_rows else ""
+        )
+        + (
+            '<section class="section page-section"><div class="section-head"><h2>Imported scanner findings</h2>'
+            f'<span class="badge">{len(imported_rows)} normalized findings</span></div>'
+            + _pdf_table(
+                ["Source", "External ID", "Title", "Severity", "Target", "Owner"],
+                imported_rows,
+            )
+            + '</section>'
+            if imported_rows else ""
+        )
+        + f'<section class="section page-section"><div class="section-head"><h2>Web discovery</h2>'
         f'<span class="badge">{len(web_rows)} pages · {len(form_rows)} forms · {len(web_endpoint_rows)} endpoints</span></div>'
         + _pdf_table(["Page", "Status", "Content type", "Bytes"], web_rows[:80])
         + _pdf_table(["Form page", "Method", "Action", "Inputs"], form_rows[:60])
@@ -1005,6 +1177,63 @@ def render_html(report: dict) -> str:
             + cve_rows
             + '</tbody></table></div></section>'
         )
+    imported_html_parts = []
+    if report.get("cloud_inventory"):
+        imported_html_parts.append(
+            '<h3>Cloud and container inventory</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>PROVIDER</th><th>ACCOUNT</th><th>REGION</th><th>TYPE</th><th>NAME / ID</th>'
+            '<th>PUBLIC ENDPOINTS</th><th>IMAGE</th></tr></thead><tbody>'
+            + "".join(
+                f'<tr><td>{escape(item.get("provider"))}</td><td>{escape(item.get("account"))}</td>'
+                f'<td>{escape(item.get("region"))}</td><td>{escape(item.get("type"))}</td>'
+                f'<td>{escape(item.get("name") or item.get("id"))}</td>'
+                f'<td class="mono">{escape(", ".join(item.get("public_endpoints") or []))}</td>'
+                f'<td class="mono">{escape(item.get("image"))}</td></tr>'
+                for item in report["cloud_inventory"]
+            )
+            + '</tbody></table></div>'
+        )
+    sbom_components = [
+        (sbom, component)
+        for sbom in report.get("sboms", [])
+        for component in sbom.get("components", [])
+    ]
+    if sbom_components:
+        imported_html_parts.append(
+            '<h3>SBOM components</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>FORMAT</th><th>COMPONENT</th><th>VERSION</th><th>TYPE</th><th>PURL</th><th>LICENSES</th>'
+            '</tr></thead><tbody>'
+            + "".join(
+                f'<tr><td>{escape(sbom.get("format"))}</td><td>{escape(component.get("name"))}</td>'
+                f'<td>{escape(component.get("version"))}</td><td>{escape(component.get("type"))}</td>'
+                f'<td class="mono">{escape(component.get("purl"))}</td>'
+                f'<td>{escape(", ".join(component.get("licenses") or []))}</td></tr>'
+                for sbom, component in sbom_components[:500]
+            )
+            + '</tbody></table></div>'
+        )
+    imported_findings = report.get("imported_findings") or []
+    if imported_findings:
+        imported_html_parts.append(
+            '<h3>Imported scanner findings</h3><div class="table-wrap"><table><thead>'
+            '<tr><th>SOURCE</th><th>ID</th><th>TITLE</th><th>SEVERITY</th><th>TARGET</th><th>OWNER</th>'
+            '</tr></thead><tbody>'
+            + "".join(
+                f'<tr><td>{escape(item.get("source"))}</td><td>{escape(item.get("external_id"))}</td>'
+                f'<td>{escape(item.get("title"))}</td><td>{escape(item.get("severity"))}</td>'
+                f'<td class="mono">{escape(item.get("target"))}</td>'
+                f'<td>{escape(item.get("owner") or "Unassigned")}</td></tr>'
+                for item in imported_findings
+            )
+            + '</tbody></table></div>'
+        )
+    imported_html = (
+        '<section class="info-panel" id="imported"><div class="panel-heading">'
+        '<h2>Imported inventory and findings</h2><span class="subtle">DECLARED / NORMALIZED</span></div>'
+        + "".join(imported_html_parts)
+        + '</section>'
+        if imported_html_parts else ""
+    )
     web_html = ""
     graph_html = resource_graph(report)
     if report.get("web") or report.get("dast"):
@@ -1285,6 +1514,7 @@ def render_html(report: dict) -> str:
         + ('<a class="nav-item" href="#company"><span class="nav-icon">C</span>Organization &amp; contacts</a>' if company else "")
         + ('<a class="nav-item" href="#web"><span class="nav-icon">W</span>Web &amp; DAST</a>' if web_html else "")
         + ('<a class="nav-item" href="#vulnerabilities"><span class="nav-icon">!</span>CVE correlation</a>' if cve_html else "")
+        + ('<a class="nav-item" href="#imported"><span class="nav-icon">I</span>Imported evidence</a>' if imported_html else "")
         + ('<a class="nav-item" href="#verification"><span class="nav-icon">V</span>Manual verification</a>' if verification_html else "")
         +
         '<a class="nav-item" href="#sources"><span class="nav-icon">~</span>Discovery sources</a>'
@@ -1355,6 +1585,7 @@ def render_html(report: dict) -> str:
         + company_html
         + (f'<section class="info-panel" id="graph">{graph_html}</section>' if graph_html else "")
         + cve_html
+        + imported_html
         + web_html
         + verification_html
         +

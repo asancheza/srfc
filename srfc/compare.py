@@ -1,4 +1,6 @@
 import hashlib
+import json
+from pathlib import Path
 
 
 def endpoint_id(check):
@@ -93,14 +95,43 @@ def compare_reports(old_report, new_report):
                 "new_status": new["alerts"][identity].get("finding_status"),
                 "old_priority": old["alerts"][identity].get("priority_score"),
                 "new_priority": new["alerts"][identity].get("priority_score"),
+                "old_owner": old["alerts"][identity].get("owner"),
+                "new_owner": new["alerts"][identity].get("owner"),
             }
             for identity in sorted(old_alerts & new_alerts, key=str)
             if (
                 old["alerts"][identity].get("finding_status"),
                 old["alerts"][identity].get("priority_score"),
+                old["alerts"][identity].get("owner"),
             ) != (
                 new["alerts"][identity].get("finding_status"),
                 new["alerts"][identity].get("priority_score"),
+                new["alerts"][identity].get("owner"),
             )
         ],
     }
+
+
+def apply_ownership(report, path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Ownership file must map target or source/id to an owner")
+    exact = data.get("exact") or {}
+    target_owners = data.get("targets") or {}
+    rules = data.get("sources") or {}
+    for finding in (report.get("dast") or {}).get("alerts", []) + report.get("imported_findings", []):
+        request = finding.get("request") or {}
+        target = str(request.get("url") or finding.get("target") or "")
+        identifier = str(finding.get("external_id") or finding.get("id") or finding.get("rule_id") or "")
+        source = str(finding.get("source") or "zap")
+        owner = exact.get(identifier)
+        if not owner:
+            owner = next((name for prefix, name in target_owners.items() if target.startswith(prefix)), None)
+        if not owner:
+            owner = rules.get(source)
+        finding["owner"] = owner or "Unassigned"
+    report.setdefault("governance", {})["ownership"] = {
+        "source": str(path),
+        "default": "Unassigned",
+    }
+    return report
