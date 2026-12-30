@@ -26,6 +26,29 @@ button { border: 0; }
 .sidebar { display: flex; flex-direction: column; position: sticky; top: 0; width: 218px; flex-shrink: 0; height: 100vh; padding: 26px 14px; background: var(--sidebar); border-right: 1px solid var(--border); }
 .brand { display: flex; align-items: center; gap: 9px; font-size: 21px; font-weight: 650; letter-spacing: -1px; }
 .report-brand-logo { display: block; width: min(116px, 100%); max-height: 28px; object-fit: contain; object-position: left center; }
+.resource-graph { min-width: 0; }
+.graph-header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.graph-header span { color: var(--muted); font-size: 9px; white-space: nowrap; }
+.graph-viewport { overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: #090b10; }
+.resource-graph svg { display: block; width: 100%; min-width: 760px; height: auto; }
+.graph-edge { fill: none; stroke: #44475a; stroke-width: 1.2; marker-end: url(#graph-arrow); }
+.graph-edge.open { stroke: #5d8f79; }
+.graph-edge.resolves { stroke: #67619b; }
+.graph-node rect { fill: #171922; stroke: #333642; }
+.graph-node.seed rect { fill: #252238; stroke: #514c7d; }
+.graph-node.host rect { fill: #171f31; stroke: #345078; }
+.graph-node.ip rect { fill: #18271f; stroke: #37684e; }
+.graph-node.service rect { fill: #232017; stroke: #65583a; }
+.graph-title { fill: #e5e7ee; font: 10px var(--mono); }
+.graph-detail { fill: #7f8797; font: 7.5px var(--mono); }
+#graph-arrow polygon { fill: #626679; }
+.graph-legend { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 10px; color: var(--muted); font-size: 9px; }
+.graph-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.graph-legend i { width: 7px; height: 7px; border-radius: 2px; background: #333; }
+.graph-legend i.seed { background: #8279c9; }
+.graph-legend i.host { background: #5986bd; }
+.graph-legend i.ip { background: #55a37c; }
+.graph-legend i.service { background: #a58b51; }
 .brand-mark { width: 27px; height: 27px; display: grid; place-items: center; color: #ddd; background: linear-gradient(140deg, #30304a, #1a1b22); border: 1px solid #49475e; border-radius: 7px; font: italic 22px Georgia, serif; }
 .brand-label { font-size: 7px; letter-spacing: 1px; color: var(--muted); font-weight: 500; margin: 3px 0 0 3px; }
 .workspace { display: flex; align-items: center; gap: 9px; padding: 12px 8px; border: 1px solid var(--border); border-radius: 6px; margin: 28px 0 21px; font-size: 11px; }

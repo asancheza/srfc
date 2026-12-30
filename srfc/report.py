@@ -23,6 +23,131 @@ def escape(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _graph_label(value, limit=32):
+    text = str(value or "")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def resource_graph(report: dict, pdf: bool = False) -> str:
+    assets = [asset for asset in report.get("assets", []) if asset.get("addresses")]
+    if not assets:
+        return ""
+    nodes = []
+    edges = []
+    seed_nodes = list(dict.fromkeys(report.get("scope", {}).get("seeds", [])))
+    host_nodes = [asset["host"] for asset in assets]
+    ip_nodes = list(dict.fromkeys(
+        address for asset in assets for address in asset.get("addresses", [])
+    ))
+    service_nodes = list(dict.fromkeys(
+        (check.get("address"), check.get("port"), (check.get("service") or {}).get("protocol") or "tcp")
+        for asset in assets
+        for check in asset.get("checks", [])
+        if check.get("state") == "open"
+    ))
+    for host in host_nodes:
+        for seed in seed_nodes:
+            if host == seed or host.endswith("." + seed):
+                edges.append(("seed:" + seed, "host:" + host, "scope"))
+                break
+    for asset in assets:
+        for address in asset.get("addresses", []):
+            edges.append(("host:" + asset["host"], "ip:" + address, "resolves"))
+        for check in asset.get("checks", []):
+            if check.get("state") != "open":
+                continue
+            key = (
+                check.get("address"), check.get("port"),
+                (check.get("service") or {}).get("protocol") or "tcp",
+            )
+            service_id = f"service:{key[0]}:{key[1]}:{key[2]}"
+            edges.append(("ip:" + check.get("address", ""), service_id, "open"))
+
+    host_nodes = host_nodes[:16]
+    ip_nodes = ip_nodes[:12]
+    service_nodes = service_nodes[:32]
+    allowed = (
+        {"seed:" + seed for seed in seed_nodes}
+        | {"host:" + host for host in host_nodes}
+        | {"ip:" + address for address in ip_nodes}
+        | {
+            f"service:{address}:{port}:{protocol}"
+            for address, port, protocol in service_nodes
+        }
+    )
+    edges = [
+        edge for edge in edges
+        if edge[0] in allowed and edge[1] in allowed
+    ]
+    width = 980
+    max_rows = max(len(seed_nodes), len(host_nodes), len(ip_nodes), len(service_nodes), 1)
+    height = max(310, 62 + max_rows * 46)
+    positions = {}
+    columns = [
+        ("seed", seed_nodes, 24, 170),
+        ("host", host_nodes, 250, 190),
+        ("ip", ip_nodes, 510, 170),
+        ("service", service_nodes, 730, 230),
+    ]
+    for kind, values, x, node_width in columns:
+        count = len(values)
+        gap = min(46, (height - 80) / max(count, 1))
+        start = 44 + (height - 90 - (count - 1) * gap) / 2
+        for index, value in enumerate(values):
+            if kind == "service":
+                address, port, protocol = value
+                node_id = f"service:{address}:{port}:{protocol}"
+                label = f"{protocol.upper()} {port}"
+                detail = address
+            else:
+                node_id = f"{kind}:{value}"
+                label = value
+                detail = {
+                    "seed": "AUTHORIZED SCOPE",
+                    "host": "RESOLVED HOST",
+                    "ip": "PUBLIC ADDRESS",
+                }.get(kind, "")
+            positions[node_id] = (x, start + index * gap, node_width, label, detail, kind)
+            nodes.append((node_id, x, start + index * gap, node_width, label, detail, kind))
+    edge_markup = []
+    for source, destination, label in edges:
+        if source not in positions or destination not in positions:
+            continue
+        sx, sy, sw, *_ = positions[source]
+        dx, dy, _, *_ = positions[destination]
+        sy += 18
+        dy += 18
+        edge_markup.append(
+            f'<path class="graph-edge {escape(label)}" d="M {sx + sw} {sy} '
+            f'C {(sx + sw + dx) / 2:.1f} {sy}, {(sx + sw + dx) / 2:.1f} {dy}, {dx} {dy}"/>'
+        )
+    node_markup = []
+    for node_id, x, y, node_width, label, detail, kind in nodes:
+        node_markup.append(
+            f'<g class="graph-node {escape(kind)}">'
+            f'<rect x="{x}" y="{y}" width="{node_width}" height="36" rx="6"/>'
+            f'<text x="{x + 10}" y="{y + 14}" class="graph-title">{escape(_graph_label(label))}</text>'
+            f'<text x="{x + 10}" y="{y + 28}" class="graph-detail">{escape(_graph_label(detail, 28))}</text>'
+            '</g>'
+        )
+    title = "Resource graph · resolved assets only" if not pdf else "Resource graph"
+    return (
+        f'<div class="resource-graph{" pdf" if pdf else ""}">'
+        f'<div class="graph-header"><h3>{escape(title)}</h3>'
+        f'<span>{len(host_nodes)} hosts · {len(ip_nodes)} IPs · {len(service_nodes)} open services</span></div>'
+        f'<div class="graph-viewport"><svg viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="Graph of domains, hosts, public addresses, and open services">'
+        '<defs><marker id="graph-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">'
+        '<polygon points="0 0, 7 3.5, 0 7"/></marker></defs>'
+        + "".join(edge_markup)
+        + "".join(node_markup)
+        + '</svg></div><div class="graph-legend">'
+        '<span><i class="seed"></i>Scope</span><span><i class="host"></i>Resolved host</span>'
+        '<span><i class="ip"></i>Public IP</span><span><i class="service"></i>Open service</span>'
+        '</div></div>'
+    )
+
+
 def render_ip_csv(report: dict) -> str:
     output = io.StringIO(newline="")
     writer = csv.writer(output)
@@ -296,6 +421,21 @@ def render_pdf_html(report: dict) -> str:
     .footer { margin-top: 7mm; border-top: 1px solid #29344a; padding-top: 3mm; color: #758198; font-size: 7pt; }
     .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 4mm; }
     .panel { padding: 4mm; background: #101827; border: 1px solid #29344b; border-radius: 2.5mm; }
+    .resource-graph { margin: 0 0 6mm; padding: 3mm; background: #0b1321; border: 1px solid #29344b; border-radius: 2.5mm; break-inside: avoid; }
+    .resource-graph .graph-header { display: flex; justify-content: space-between; align-items: baseline; gap: 4mm; margin-bottom: 2mm; }
+    .resource-graph .graph-header h3 { margin: 0; font-size: 10pt; }
+    .resource-graph .graph-header span { color: #8996ad; font-size: 7pt; }
+    .resource-graph .graph-viewport { overflow: hidden; }
+    .resource-graph svg { display: block; width: 100%; height: auto; }
+    .resource-graph .graph-edge { fill: none; stroke: #44475a; stroke-width: 1.2; marker-end: url(#graph-arrow); }
+    .resource-graph .graph-node rect { fill: #171922; stroke: #333642; }
+    .resource-graph .graph-node.seed rect { fill: #252238; stroke: #514c7d; }
+    .resource-graph .graph-node.host rect { fill: #171f31; stroke: #345078; }
+    .resource-graph .graph-node.ip rect { fill: #18271f; stroke: #37684e; }
+    .resource-graph .graph-node.service rect { fill: #232017; stroke: #65583a; }
+    .resource-graph .graph-title { fill: #e5e7ee; font: 8.2px ui-monospace, monospace; }
+    .resource-graph .graph-detail { fill: #8791a6; font: 6.3px ui-monospace, monospace; }
+    .resource-graph .graph-legend { display: none; }
     """
 
     summary_values = [
@@ -573,6 +713,7 @@ def render_pdf_html(report: dict) -> str:
         f'<div class="panel"><h3>Warnings & limitations</h3><ul>{_pdf_list(warnings + limitations) or "<li>None recorded.</li>"}</ul></div></div></section>'
         f'<section class="section page-section"><div class="section-head"><h2>Assets and IP inventory</h2>'
         f'<span class="badge">{len(asset_rows)} assets · {len(ip_rows)} addresses</span></div>'
+        + resource_graph(report, pdf=True)
         + _pdf_table(["Host", "Addresses", "Open services", "Sources"], asset_rows)
         + _pdf_table(
             ["IP", "Port", "Service", "Product / version", "Probe", "Confidence"],
@@ -865,6 +1006,7 @@ def render_html(report: dict) -> str:
             + '</tbody></table></div></section>'
         )
     web_html = ""
+    graph_html = resource_graph(report)
     if report.get("web") or report.get("dast"):
         page_rows = []
         form_rows = []
@@ -1138,7 +1280,8 @@ def render_html(report: dict) -> str:
         '<a class="nav-item active" href="#overview"><span class="nav-icon">/</span>Overview</a>'
         f'<a class="nav-item" href="#inventory"><span class="nav-icon">#</span>Assets<span class="nav-count">{len(assets)}</span></a>'
         f'<a class="nav-item" href="#ip-inventory"><span class="nav-icon">:</span>IP inventory<span class="nav-count">{len(addresses)}</span></a>'
-        '<a class="nav-item" href="#dns-records"><span class="nav-icon">@</span>DNS records</a>'
+        + ('<a class="nav-item" href="#graph"><span class="nav-icon">G</span>Resource graph</a>' if graph_html else "")
+        + '<a class="nav-item" href="#dns-records"><span class="nav-icon">@</span>DNS records</a>'
         + ('<a class="nav-item" href="#company"><span class="nav-icon">C</span>Organization &amp; contacts</a>' if company else "")
         + ('<a class="nav-item" href="#web"><span class="nav-icon">W</span>Web &amp; DAST</a>' if web_html else "")
         + ('<a class="nav-item" href="#vulnerabilities"><span class="nav-icon">!</span>CVE correlation</a>' if cve_html else "")
@@ -1210,6 +1353,7 @@ def render_html(report: dict) -> str:
         + ("".join(dns_rows) or '<tr><td colspan="4">No supplemental DNS records collected. See source status.</td></tr>')
         + '</tbody></table></div></section>'
         + company_html
+        + (f'<section class="info-panel" id="graph">{graph_html}</section>' if graph_html else "")
         + cve_html
         + web_html
         + verification_html

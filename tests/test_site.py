@@ -8,10 +8,23 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from scripts.build_site import demo_report
-from srfc.report import merge_brand, merge_reports, report_brand, render_pdf_html, save_reports
+from srfc.report import (
+    merge_brand, merge_reports, report_brand, render_pdf_html, resource_graph, save_reports,
+)
 
 
 class SiteTests(unittest.TestCase):
+    def test_resource_graph_contains_only_resolved_hosts_and_open_services(self):
+        report = demo_report()
+        report["assets"].append({
+            "host": "missing.example", "addresses": [], "checks": [],
+        })
+        graph = resource_graph(report)
+        self.assertIn("Resource graph", graph)
+        self.assertIn("RESOLVED HOST", graph)
+        self.assertNotIn("missing.example", graph)
+        self.assertIn("open services", graph)
+
     def test_merge_reports_preserves_surface_and_adds_dast(self):
         base = demo_report()
         base["scope"]["seeds"] = ["example.com"]
